@@ -4,7 +4,7 @@ A Windows desktop application that monitors and automatically restarts your appl
 
 ## Features
 
-- **Auto-start on Windows login** - Launches automatically when you log in via Registry Run key
+- **Auto-start on Windows login** - Launches automatically when you log in, through a Task Scheduler logon task that runs with highest privileges (Windows does not start elevated apps from the Registry Run key)
 - **Process monitoring** - Monitors managed processes and automatically restarts them if they exit
 - **Multiple file types** - Supports executables (`.exe`), PowerShell scripts (`.ps1`), and batch files (`.bat`, `.cmd`)
 - **Configurable restart delay** - Set custom initial delay per application before restart (with exponential backoff on repeated failures)
@@ -64,12 +64,12 @@ dotnet publish src/AlwaysRun/AlwaysRun.csproj -c Release -r win-x64 --self-conta
 When a monitored application exits:
 1. Waits for the configured restart delay (per-app setting)
 2. Attempts to restart
-3. If it crashes again quickly, applies exponential backoff (2x delay each time, max 5 minutes)
+3. If it crashes again quickly, applies exponential backoff (2x delay each time, max 5 minutes, or the configured delay if that is longer)
 4. If the app runs healthy for 60+ seconds, the backoff resets
 
 ### Settings
 
-- **Start with Windows** - Toggle auto-start on login
+- **Start with Windows** - Toggle auto-start on login (creates or removes the `AlwaysRun (<user name>)` scheduled task; an entry left in the Run key by older versions is migrated automatically)
 - **Exit on close** - When unchecked, closing the window minimizes to system tray
 - **Pause automatic restarts** - Leaves current processes running, suppresses crash and scheduled restarts, and starts missing non-paused items when unchecked
 
@@ -95,9 +95,6 @@ cd AlwayRun
 # Build
 dotnet build AlwaysRun.sln
 
-# Run tests
-dotnet test AlwaysRun.sln
-
 # Run the application
 dotnet run --project src/AlwaysRun
 ```
@@ -112,7 +109,6 @@ AlwaysRun/
 │   ├── ViewModels/          # MVVM view models
 │   ├── Views/               # WPF XAML views
 │   └── Infrastructure/      # Helpers and utilities
-├── tests/AlwaysRun.Tests/   # Unit tests
 └── .doc/                    # Specifications and documentation
 ```
 
@@ -122,7 +118,6 @@ AlwaysRun/
 - WPF (Windows Presentation Foundation)
 - CommunityToolkit.Mvvm (MVVM framework)
 - Serilog (structured logging)
-- xUnit + FluentAssertions (testing)
 
 ## License
 

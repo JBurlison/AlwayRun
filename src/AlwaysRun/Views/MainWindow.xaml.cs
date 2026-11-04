@@ -11,6 +11,7 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel _viewModel;
     private bool _forceClose;
+    private bool _shutdownStarted;
 
     public MainWindow(MainViewModel viewModel)
     {
@@ -55,19 +56,30 @@ public partial class MainWindow : Window
             return;
         }
 
+        // Keep the window until shutdown has finished stopping the apps.
+        e.Cancel = true;
+
+        if (_shutdownStarted)
+        {
+            return;
+        }
+
         if (!_viewModel.ExitOnClose)
         {
             // Minimize to tray instead of closing
-            e.Cancel = true;
             Hide();
             return;
         }
 
-        // Exit on close is enabled - perform shutdown
-        e.Cancel = true;
-        _forceClose = true;
-        await _viewModel.ShutdownAsync();
-        Close();
+        // Exit on close is enabled - perform shutdown. Leave this handler first:
+        // stopping the apps can finish synchronously, and Close() throws if it is
+        // called while the window is still closing.
+        await Task.Yield();
+        await ForceCloseAsync();
+
+        // ShutdownMode is OnExplicitShutdown, so closing the window alone would leave
+        // AlwaysRun running in the tray with a window that can never be shown again.
+        System.Windows.Application.Current.Shutdown();
     }
 
     /// <summary>
@@ -75,9 +87,21 @@ public partial class MainWindow : Window
     /// </summary>
     public async Task ForceCloseAsync()
     {
-        _forceClose = true;
-        await _viewModel.ShutdownAsync();
-        Close();
+        if (_shutdownStarted)
+        {
+            return;
+        }
+
+        _shutdownStarted = true;
+        try
+        {
+            await _viewModel.ShutdownAsync();
+        }
+        finally
+        {
+            _forceClose = true;
+            Close();
+        }
     }
 
     /// <summary>
@@ -85,6 +109,12 @@ public partial class MainWindow : Window
     /// </summary>
     public void BringToForeground()
     {
+        if (_shutdownStarted)
+        {
+            // A closed window cannot be shown again.
+            return;
+        }
+
         Show();
         WindowState = WindowState.Normal;
         Activate();

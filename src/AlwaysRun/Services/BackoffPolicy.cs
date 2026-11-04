@@ -5,8 +5,6 @@ namespace AlwaysRun.Services;
 /// </summary>
 public sealed class BackoffPolicy
 {
-    private static readonly Random Jitter = new();
-
     /// <summary>
     /// Initial delay before first restart attempt.
     /// </summary>
@@ -48,21 +46,26 @@ public sealed class BackoffPolicy
 
         var baseDelay = customInitialDelay ?? InitialDelay;
 
+        // Never cap below the configured initial delay, so a per-app delay longer
+        // than MaxDelay is still honored.
+        var capMs = Math.Max(MaxDelay.TotalMilliseconds, baseDelay.TotalMilliseconds);
+
         // Calculate exponential delay: baseDelay * (Multiplier ^ attemptCount)
         var delayMs = baseDelay.TotalMilliseconds * Math.Pow(Multiplier, attemptCount);
 
         // Cap at maximum
-        delayMs = Math.Min(delayMs, MaxDelay.TotalMilliseconds);
+        delayMs = Math.Min(delayMs, capMs);
 
         if (addJitter)
         {
             // Add jitter: +/- JitterPercentage
             var jitterRange = delayMs * JitterPercentage;
-            var jitterOffset = (Jitter.NextDouble() * 2 - 1) * jitterRange;
+            // Random.Shared is thread-safe; restarts are scheduled from many threads.
+            var jitterOffset = (Random.Shared.NextDouble() * 2 - 1) * jitterRange;
             delayMs += jitterOffset;
 
             // Ensure we don't go below zero or above max
-            delayMs = Math.Max(0, Math.Min(delayMs, MaxDelay.TotalMilliseconds));
+            delayMs = Math.Max(0, Math.Min(delayMs, capMs));
         }
 
         return TimeSpan.FromMilliseconds(delayMs);

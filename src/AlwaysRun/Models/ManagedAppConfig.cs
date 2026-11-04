@@ -8,6 +8,11 @@ namespace AlwaysRun.Models;
 /// </summary>
 public record ManagedAppConfig
 {
+    public const int MinRestartDelaySeconds = 1;
+    public const int MaxRestartDelaySeconds = 86_400;
+    public const int MinScheduledRestartIntervalHours = 1;
+    public const int MaxScheduledRestartIntervalHours = 720;
+
     public required Guid Id { get; init; }
     public required string DisplayName { get; init; }
     public required string FilePath { get; init; }

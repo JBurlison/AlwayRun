@@ -64,6 +64,9 @@
                                 <DataTrigger Binding="{Binding EventType}" Value="Resumed">
                                     <Setter Property="Foreground" Value="DodgerBlue"/>
                                 </DataTrigger>
+                                <DataTrigger Binding="{Binding EventType}" Value="Scheduled Restart">
+                                    <Setter Property="Foreground" Value="MediumPurple"/>
+                                </DataTrigger>
                             </Style.Triggers>
                         </Style>
                     </DataGridTextColumn.ElementStyle>

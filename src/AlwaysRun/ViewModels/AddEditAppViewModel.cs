@@ -107,6 +107,8 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
         ValidateForm();
     }
 
+    partial void OnRestartDelaySecondsChanged(int value) => ValidateForm();
+
     partial void OnScheduledRestartEnabledChanged(bool value) => ValidateForm();
 
     partial void OnScheduledRestartIntervalHoursChanged(int value) => ValidateForm();
@@ -223,9 +225,11 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
             AppType = appType,
             IsPaused = false,
             UsePowerShellBypass = appType == AppType.PowerShell && UsePowerShellBypass,
-            RestartDelaySeconds = Math.Max(1, RestartDelaySeconds),
+            RestartDelaySeconds = Math.Clamp(RestartDelaySeconds,
+                ManagedAppConfig.MinRestartDelaySeconds, ManagedAppConfig.MaxRestartDelaySeconds),
             ScheduledRestartEnabled = ScheduledRestartEnabled,
-            ScheduledRestartIntervalHours = Math.Clamp(ScheduledRestartIntervalHours, 1, 720),
+            ScheduledRestartIntervalHours = Math.Clamp(ScheduledRestartIntervalHours,
+                ManagedAppConfig.MinScheduledRestartIntervalHours, ManagedAppConfig.MaxScheduledRestartIntervalHours),
             ScheduledRestartMethod = ScheduledRestartMethod,
             GracefulShutdownCommand = string.IsNullOrWhiteSpace(GracefulShutdownCommand)
                 ? null
@@ -282,7 +286,17 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
             return false;
         }
 
-        if (ScheduledRestartEnabled && ScheduledRestartIntervalHours < 1)
+        if (RestartDelaySeconds is < ManagedAppConfig.MinRestartDelaySeconds
+            or > ManagedAppConfig.MaxRestartDelaySeconds)
+        {
+            ValidationError = $"The restart delay must be between {ManagedAppConfig.MinRestartDelaySeconds} " +
+                              $"and {ManagedAppConfig.MaxRestartDelaySeconds} seconds.";
+            HasValidationError = true;
+            SaveCommand.NotifyCanExecuteChanged();
+            return false;
+        }
+
+        if (ScheduledRestartEnabled && ScheduledRestartIntervalHours < ManagedAppConfig.MinScheduledRestartIntervalHours)
         {
             ValidationError = "The scheduled restart interval must be at least 1 hour.";
             HasValidationError = true;
@@ -290,7 +304,7 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
             return false;
         }
 
-        if (ScheduledRestartEnabled && ScheduledRestartIntervalHours > 720)
+        if (ScheduledRestartEnabled && ScheduledRestartIntervalHours > ManagedAppConfig.MaxScheduledRestartIntervalHours)
         {
             ValidationError = "The scheduled restart interval cannot exceed 720 hours (30 days).";
             HasValidationError = true;

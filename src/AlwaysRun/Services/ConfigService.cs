@@ -29,10 +29,9 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
     public async ValueTask<AppConfiguration> LoadAsync(CancellationToken ct = default)
     {
         await _lock.WaitAsync(ct);
+        var filePath = AppPaths.ConfigFilePath;
         try
         {
-            var filePath = AppPaths.ConfigFilePath;
-
             if (!File.Exists(filePath))
             {
                 logger.LogInformation("Configuration file not found at {FilePath}, creating default configuration", filePath);
@@ -70,6 +69,7 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
             if (config is null)
             {
                 logger.LogWarning("Configuration file was empty or invalid, returning default configuration");
+                PreserveUnreadableConfig(filePath);
                 return AppConfiguration.CreateDefault();
             }
 
@@ -99,11 +99,31 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
         catch (JsonException ex)
         {
             logger.LogError(ex, "Failed to parse configuration file, returning default configuration");
+            PreserveUnreadableConfig(filePath);
             return AppConfiguration.CreateDefault();
         }
         finally
         {
             _lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Copies an unreadable config aside before defaults are used. The next save
+    /// overwrites config.json, which would otherwise lose every configured app
+    /// because of one hand-editing mistake.
+    /// </summary>
+    private void PreserveUnreadableConfig(string filePath)
+    {
+        try
+        {
+            var backupPath = $"{filePath}.unreadable-{DateTime.Now:yyyyMMdd-HHmmss}";
+            File.Copy(filePath, backupPath, overwrite: true);
+            logger.LogWarning("Saved a copy of the unreadable configuration to {BackupPath}", backupPath);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Could not back up the unreadable configuration file {FilePath}", filePath);
         }
     }
 

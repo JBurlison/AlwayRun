@@ -119,6 +119,7 @@ public sealed partial class RecoveryEventViewModel : ViewModelBase
         RecoveryEventType.Stopped => "Stopped",
         RecoveryEventType.Paused => "Paused",
         RecoveryEventType.Resumed => "Resumed",
+        RecoveryEventType.ScheduledRestart => "Scheduled Restart",
         _ => type.ToString()
     };
 

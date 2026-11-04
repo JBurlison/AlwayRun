@@ -135,12 +135,18 @@ public sealed partial class MainViewModel : ViewModelBase
 
     partial void OnAutoStartEnabledChanged(bool value)
     {
-        _ = SetAutoStartAsync(value);
+        // During load this only mirrors the current registration. Re-registering an
+        // enabled task refreshes its path and migrates an old Run key entry, so it
+        // still runs, but without a status message.
+        _ = SetAutoStartAsync(value, reportSuccess: !IsLoading);
     }
 
     partial void OnExitOnCloseChanged(bool value)
     {
-        _ = SaveConfigAsync();
+        if (!IsLoading)
+        {
+            _ = SaveConfigAsync();
+        }
     }
 
     partial void OnAutoRestartPausedChanged(bool value)
@@ -160,7 +166,7 @@ public sealed partial class MainViewModel : ViewModelBase
             : "Automatic restarts resumed";
     }
 
-    private async Task SetAutoStartAsync(bool enabled)
+    private async Task SetAutoStartAsync(bool enabled, bool reportSuccess)
     {
         var result = await _autoStartService.SetEnabledAsync(enabled);
         if (!result.IsSuccess)
@@ -168,7 +174,7 @@ public sealed partial class MainViewModel : ViewModelBase
             _logger.LogWarning("Failed to set auto-start: {Error}", result.Error);
             StatusMessage = $"Failed to update auto-start: {result.Error}";
         }
-        else
+        else if (reportSuccess)
         {
             StatusMessage = enabled ? "Auto-start enabled" : "Auto-start disabled";
         }
@@ -209,13 +215,13 @@ public sealed partial class MainViewModel : ViewModelBase
     [RelayCommand(CanExecute = nameof(HasSelectedApp))]
     private async Task EditAsync()
     {
-        if (SelectedApp is null) return;
+        if (SelectedApp is not { } app) return;
 
-        _logger.LogDebug("Edit command invoked for {DisplayName}", SelectedApp.DisplayName);
+        _logger.LogDebug("Edit command invoked for {DisplayName}", app.DisplayName);
 
         var vm = _addEditVmFactory();
         vm.IsEditMode = true;
-        vm.LoadFromConfig(SelectedApp.ToConfig());
+        vm.LoadFromConfig(app.ToConfig());
 
         ShowAddEditDialogRequested?.Invoke(this, vm);
 
@@ -224,21 +230,21 @@ public sealed partial class MainViewModel : ViewModelBase
             var config = vm.ResultConfig;
 
             // Update the view model with editable properties
-            SelectedApp.DisplayName = config.DisplayName;
-            SelectedApp.FilePath = config.FilePath;
-            SelectedApp.Arguments = config.Arguments;
-            SelectedApp.WorkingDirectory = config.WorkingDirectory;
-            SelectedApp.AppType = config.AppType;
-            SelectedApp.UsePowerShellBypass = config.UsePowerShellBypass;
-            SelectedApp.RestartDelaySeconds = config.RestartDelaySeconds;
-            SelectedApp.ScheduledRestartEnabled = config.ScheduledRestartEnabled;
-            SelectedApp.ScheduledRestartIntervalHours = config.ScheduledRestartIntervalHours;
-            SelectedApp.ScheduledRestartMethod = config.ScheduledRestartMethod;
-            SelectedApp.GracefulShutdownCommand = config.GracefulShutdownCommand;
+            app.DisplayName = config.DisplayName;
+            app.FilePath = config.FilePath;
+            app.Arguments = config.Arguments;
+            app.WorkingDirectory = config.WorkingDirectory;
+            app.AppType = config.AppType;
+            app.UsePowerShellBypass = config.UsePowerShellBypass;
+            app.RestartDelaySeconds = config.RestartDelaySeconds;
+            app.ScheduledRestartEnabled = config.ScheduledRestartEnabled;
+            app.ScheduledRestartIntervalHours = config.ScheduledRestartIntervalHours;
+            app.ScheduledRestartMethod = config.ScheduledRestartMethod;
+            app.GracefulShutdownCommand = config.GracefulShutdownCommand;
 
             // Use ToConfig() to preserve runtime state (IsPaused, timestamps) that
             // the dialog's ResultConfig does not carry.
-            var updatedConfig = SelectedApp.ToConfig();
+            var updatedConfig = app.ToConfig();
             await _processMonitor.UpdateAppAsync(updatedConfig);
             await SaveConfigAsync();
 
@@ -250,26 +256,29 @@ public sealed partial class MainViewModel : ViewModelBase
     [RelayCommand(CanExecute = nameof(HasSelectedApp))]
     private async Task RemoveAsync()
     {
-        if (SelectedApp is null) return;
+        if (SelectedApp is not { } app) return;
 
         var result = WpfMessageBox.Show(
-            $"Are you sure you want to remove '{SelectedApp.DisplayName}'?",
+            $"Are you sure you want to remove '{app.DisplayName}'?",
             "Confirm Remove",
             WpfMessageBoxButton.YesNo,
             WpfMessageBoxImage.Question);
 
         if (result != WpfMessageBoxResult.Yes) return;
 
-        var appId = SelectedApp.Id;
-        var displayName = SelectedApp.DisplayName;
+        var appId = app.Id;
+        var displayName = app.DisplayName;
 
         _logger.LogInformation("Removing app: {DisplayName} ({AppId})", displayName, appId);
 
         await _processMonitor.RemoveAppAsync(appId);
-        Apps.Remove(SelectedApp);
+        Apps.Remove(app);
         SelectedApp = null;
 
         await SaveConfigAsync();
+
+        // Nothing can open this history once the app is gone.
+        await _recoveryLogService.ClearHistoryAsync(appId);
 
         StatusMessage = $"Removed: {displayName}";
     }
@@ -277,56 +286,56 @@ public sealed partial class MainViewModel : ViewModelBase
     [RelayCommand(CanExecute = nameof(CanPauseSelected))]
     private async Task PauseAsync()
     {
-        if (SelectedApp is null) return;
+        if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Pausing app: {DisplayName} ({AppId})", SelectedApp.DisplayName, SelectedApp.Id);
+        _logger.LogInformation("Pausing app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
 
-        SelectedApp.IsPaused = true;
-        await _processMonitor.PauseAsync(SelectedApp.Id);
+        app.IsPaused = true;
+        await _processMonitor.PauseAsync(app.Id);
         await SaveConfigAsync();
 
-        StatusMessage = $"Paused: {SelectedApp.DisplayName}";
+        StatusMessage = $"Paused: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
 
     [RelayCommand(CanExecute = nameof(CanResumeSelected))]
     private async Task ResumeAsync()
     {
-        if (SelectedApp is null) return;
+        if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Resuming app: {DisplayName} ({AppId})", SelectedApp.DisplayName, SelectedApp.Id);
+        _logger.LogInformation("Resuming app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
 
-        SelectedApp.IsPaused = false;
-        await _processMonitor.ResumeAsync(SelectedApp.Id);
+        app.IsPaused = false;
+        await _processMonitor.ResumeAsync(app.Id);
         await SaveConfigAsync();
 
-        StatusMessage = $"Resumed: {SelectedApp.DisplayName}";
+        StatusMessage = $"Resumed: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
 
     [RelayCommand(CanExecute = nameof(CanStartSelected))]
     private async Task StartAsync()
     {
-        if (SelectedApp is null) return;
+        if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Starting app: {DisplayName} ({AppId})", SelectedApp.DisplayName, SelectedApp.Id);
+        _logger.LogInformation("Starting app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
 
-        await _processMonitor.StartAsync(SelectedApp.Id);
+        await _processMonitor.StartAsync(app.Id);
 
-        StatusMessage = $"Starting: {SelectedApp.DisplayName}";
+        StatusMessage = $"Starting: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
 
     [RelayCommand(CanExecute = nameof(CanStopSelected))]
     private async Task StopAsync()
     {
-        if (SelectedApp is null) return;
+        if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Stopping app: {DisplayName} ({AppId})", SelectedApp.DisplayName, SelectedApp.Id);
+        _logger.LogInformation("Stopping app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
 
-        await _processMonitor.StopAsync(SelectedApp.Id);
+        await _processMonitor.StopAsync(app.Id);
 
-        StatusMessage = $"Stopped: {SelectedApp.DisplayName}";
+        StatusMessage = $"Stopped: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
 
@@ -438,26 +447,42 @@ public sealed partial class MainViewModel : ViewModelBase
 
     private void OnStatusChanged(object? sender, AppStatusChangedEventArgs e)
     {
-        // Marshal to UI thread
-        WpfApplication.Current?.Dispatcher.Invoke(() =>
+        var dispatcher = WpfApplication.Current?.Dispatcher;
+        if (dispatcher is null)
         {
-            var app = Apps.FirstOrDefault(a => a.Id == e.AppId);
-            if (app is null) return;
+            return;
+        }
 
-            app.Status = e.Status;
-            app.LastStartTime = e.LastStartTime ?? app.LastStartTime;
-            app.LastExitTime = e.LastExitTime ?? app.LastExitTime;
-            app.LastExitCode = e.LastExitCode ?? app.LastExitCode;
-            app.ErrorMessage = e.Error;
+        if (dispatcher.CheckAccess())
+        {
+            ApplyStatus(e);
+            return;
+        }
 
-            _logger.LogDebug("Status updated for {DisplayName}: {Status}", app.DisplayName, e.Status);
+        // Queue rather than block: a synchronous Invoke from a monitor thread can
+        // deadlock against a UI-thread call into the monitor. Queued updates keep
+        // their order, and each event is a complete snapshot.
+        dispatcher.InvokeAsync(() => ApplyStatus(e));
+    }
 
-            // Update command states when status changes
-            if (app == SelectedApp)
-            {
-                NotifyAppCommandsCanExecuteChanged();
-            }
-        });
+    private void ApplyStatus(AppStatusChangedEventArgs e)
+    {
+        var app = Apps.FirstOrDefault(a => a.Id == e.AppId);
+        if (app is null) return;
+
+        app.Status = e.Status;
+        app.LastStartTime = e.LastStartTime ?? app.LastStartTime;
+        app.LastExitTime = e.LastExitTime ?? app.LastExitTime;
+        app.LastExitCode = e.LastExitCode ?? app.LastExitCode;
+        app.ErrorMessage = e.Error;
+
+        _logger.LogDebug("Status updated for {DisplayName}: {Status}", app.DisplayName, e.Status);
+
+        // Update command states when status changes
+        if (app == SelectedApp)
+        {
+            NotifyAppCommandsCanExecuteChanged();
+        }
     }
 
     private async Task SaveConfigAsync()

@@ -13,12 +13,22 @@ namespace AlwaysRun.Services;
 /// </summary>
 public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRecoveryLogService
 {
+    // Once a history file passes this size it is trimmed to the newest entries, so an
+    // app that crash-loops for months does not grow its file without bound.
+    private const long TrimThresholdBytes = 1024 * 1024;
+    private const int RetainedEntriesAfterTrim = 2000;
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
+
+    // Events are logged fire-and-forget from several threads, often in pairs (for
+    // example Stopped then Paused). Concurrent opens of the same file fail, so all
+    // file access goes through this lock.
+    private readonly SemaphoreSlim _fileLock = new(1, 1);
 
     private static string HistoryDirectory => Path.Combine(AppPaths.AppDataDirectory, "history");
 
@@ -30,12 +40,21 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
     {
         try
         {
-            Directory.CreateDirectory(HistoryDirectory);
+            await _fileLock.WaitAsync(ct);
+            try
+            {
+                Directory.CreateDirectory(HistoryDirectory);
 
-            var filePath = GetLogFilePath(appId);
-            var json = JsonSerializer.Serialize(recoveryEvent, JsonOptions);
+                var filePath = GetLogFilePath(appId);
+                var json = JsonSerializer.Serialize(recoveryEvent, JsonOptions);
 
-            await File.AppendAllTextAsync(filePath, json + Environment.NewLine, ct);
+                await File.AppendAllTextAsync(filePath, json + Environment.NewLine, ct);
+                await TrimIfNeededAsync(filePath, ct);
+            }
+            finally
+            {
+                _fileLock.Release();
+            }
 
             logger.LogDebug("Logged {EventType} event for app {AppId}", recoveryEvent.EventType, appId);
         }
@@ -50,14 +69,24 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
     {
         var filePath = GetLogFilePath(appId);
 
-        if (!File.Exists(filePath))
-        {
-            return [];
-        }
-
         try
         {
-            var lines = await File.ReadAllLinesAsync(filePath, ct);
+            string[] lines;
+            await _fileLock.WaitAsync(ct);
+            try
+            {
+                if (!File.Exists(filePath))
+                {
+                    return [];
+                }
+
+                lines = await File.ReadAllLinesAsync(filePath, ct);
+            }
+            finally
+            {
+                _fileLock.Release();
+            }
+
             var events = new List<RecoveryEvent>(Math.Min(lines.Length, maxEntries));
 
             // Read all lines, then take the most recent entries
@@ -93,22 +122,42 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
     }
 
     /// <inheritdoc/>
-    public ValueTask ClearHistoryAsync(Guid appId, CancellationToken ct = default)
+    public async ValueTask ClearHistoryAsync(Guid appId, CancellationToken ct = default)
     {
         try
         {
-            var filePath = GetLogFilePath(appId);
-            if (File.Exists(filePath))
+            await _fileLock.WaitAsync(ct);
+            try
             {
-                File.Delete(filePath);
-                logger.LogInformation("Cleared recovery history for app {AppId}", appId);
+                var filePath = GetLogFilePath(appId);
+                if (File.Exists(filePath))
+                {
+                    File.Delete(filePath);
+                    logger.LogInformation("Cleared recovery history for app {AppId}", appId);
+                }
+            }
+            finally
+            {
+                _fileLock.Release();
             }
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to clear recovery history for app {AppId}", appId);
         }
+    }
 
-        return ValueTask.CompletedTask;
+    private static async Task TrimIfNeededAsync(string filePath, CancellationToken ct)
+    {
+        if (new FileInfo(filePath).Length <= TrimThresholdBytes)
+        {
+            return;
+        }
+
+        var lines = await File.ReadAllLinesAsync(filePath, ct);
+        if (lines.Length > RetainedEntriesAfterTrim)
+        {
+            await File.WriteAllLinesAsync(filePath, lines[^RetainedEntriesAfterTrim..], ct);
+        }
     }
 }

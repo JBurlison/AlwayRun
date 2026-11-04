@@ -21,8 +21,12 @@ namespace AlwaysRun;
 public partial class App : WpfApplication
 {
     private const string MutexName = "AlwaysRun_SingleInstance_Mutex";
+    private const string ShowWindowEventName = "AlwaysRun_ShowWindow_Event";
 
     private Mutex? _instanceMutex;
+    private bool _ownsInstanceMutex;
+    private EventWaitHandle? _showWindowEvent;
+    private RegisteredWaitHandle? _showWindowRegistration;
     private IServiceProvider? _serviceProvider;
     private ITrayService? _trayService;
     private MainWindow? _mainWindow;
@@ -44,6 +48,7 @@ public partial class App : WpfApplication
 
         // Configure Serilog
         ConfigureSerilog();
+        RegisterGlobalExceptionHandlers();
 
         // Check for single instance
         if (!AcquireSingleInstanceMutex())
@@ -70,12 +75,17 @@ public partial class App : WpfApplication
         _mainWindow = _serviceProvider.GetRequiredService<MainWindow>();
         _mainWindow.Show();
 
+        ListenForShowWindowRequests();
+
         Log.Information("AlwaysRun application started");
     }
 
     protected override void OnExit(WpfExitEventArgs e)
     {
         Log.Information("AlwaysRun application exiting");
+
+        _showWindowRegistration?.Unregister(null);
+        _showWindowEvent?.Dispose();
 
         _trayService?.Hide();
         _trayService?.Dispose();
@@ -85,7 +95,12 @@ public partial class App : WpfApplication
             disposable.Dispose();
         }
 
-        _instanceMutex?.ReleaseMutex();
+        // Only the instance that created the mutex owns it; releasing it from a
+        // second instance throws.
+        if (_ownsInstanceMutex)
+        {
+            _instanceMutex?.ReleaseMutex();
+        }
         _instanceMutex?.Dispose();
 
         Log.CloseAndFlush();
@@ -107,17 +122,81 @@ public partial class App : WpfApplication
         Log.Information("Serilog configured, logging to {LogPath}", AppPaths.LogsDirectory);
     }
 
+    private void RegisterGlobalExceptionHandlers()
+    {
+        // A supervisor should keep running after an unexpected UI error, so log it
+        // and mark it handled instead of letting WPF end the process (and with it,
+        // monitoring of every managed app).
+        DispatcherUnhandledException += (_, args) =>
+        {
+            Log.Error(args.Exception, "Unhandled exception on the UI thread");
+            args.Handled = true;
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            Log.Fatal(args.ExceptionObject as Exception,
+                "Unhandled exception (terminating: {IsTerminating})", args.IsTerminating);
+            if (args.IsTerminating)
+            {
+                Log.CloseAndFlush();
+            }
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            Log.Error(args.Exception, "Unobserved task exception");
+            args.SetObserved();
+        };
+    }
+
     private bool AcquireSingleInstanceMutex()
     {
         _instanceMutex = new Mutex(true, MutexName, out var createdNew);
+        _ownsInstanceMutex = createdNew;
         return createdNew;
+    }
+
+    /// <summary>
+    /// Lets a second launch (for example from a shortcut while AlwaysRun sits in
+    /// the tray) bring this instance's window to the front.
+    /// </summary>
+    private void ListenForShowWindowRequests()
+    {
+        try
+        {
+            _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
+            _showWindowRegistration = ThreadPool.RegisterWaitForSingleObject(
+                _showWindowEvent,
+                (_, _) => Dispatcher.InvokeAsync(() => _mainWindow?.BringToForeground()),
+                state: null,
+                millisecondsTimeOutInterval: Timeout.Infinite,
+                executeOnlyOnce: false);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not listen for requests from other instances to show the window");
+        }
     }
 
     private static void BringExistingInstanceToForeground()
     {
-        // Send a message to the existing instance to bring it to foreground
-        // For simplicity, we just exit here - the existing instance handles its own tray
-        Log.Information("Exiting to allow existing instance to continue");
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(ShowWindowEventName, out var showWindowEvent))
+            {
+                using (showWindowEvent)
+                {
+                    showWindowEvent.Set();
+                }
+
+                Log.Information("Asked the running instance to show its window");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Could not signal the running instance");
+        }
     }
 
     private IServiceProvider ConfigureServices()
@@ -166,22 +245,28 @@ public partial class App : WpfApplication
 
     private async void OnTrayExitRequested(object? sender, EventArgs e)
     {
-        await Dispatcher.InvokeAsync(async () =>
+        await RunOnUiThreadAsync(async () =>
         {
             Log.Information("Exit requested from tray");
 
-            if (_mainWindow != null)
+            try
             {
-                await _mainWindow.ForceCloseAsync();
+                if (_mainWindow != null)
+                {
+                    await _mainWindow.ForceCloseAsync();
+                }
             }
-
-            Shutdown();
+            finally
+            {
+                // Exit even if stopping the apps failed; disposal still ends them.
+                Shutdown();
+            }
         });
     }
 
     private async void OnTrayPauseAllRequested(object? sender, EventArgs e)
     {
-        await Dispatcher.InvokeAsync(async () =>
+        await RunOnUiThreadAsync(async () =>
         {
             Log.Information("Pause All requested from tray");
             var mainVm = _serviceProvider?.GetService<MainViewModel>();
@@ -194,7 +279,7 @@ public partial class App : WpfApplication
 
     private async void OnTrayResumeAllRequested(object? sender, EventArgs e)
     {
-        await Dispatcher.InvokeAsync(async () =>
+        await RunOnUiThreadAsync(async () =>
         {
             Log.Information("Resume All requested from tray");
             var mainVm = _serviceProvider?.GetService<MainViewModel>();
@@ -204,6 +289,14 @@ public partial class App : WpfApplication
             }
         });
     }
+
+    /// <summary>
+    /// Runs <paramref name="action"/> on the UI thread and waits for all of it.
+    /// Awaiting Dispatcher.InvokeAsync(async ...) directly only waits for the first
+    /// await inside, and any exception after that is lost.
+    /// </summary>
+    private Task RunOnUiThreadAsync(Func<Task> action) =>
+        Dispatcher.InvokeAsync(action).Task.Unwrap();
 
     private static bool IsRunningAsAdministrator()
     {

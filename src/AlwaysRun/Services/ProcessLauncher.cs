@@ -32,9 +32,16 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
             var process = new Process { StartInfo = startInfo };
             process.EnableRaisingEvents = true;
 
-            if (!process.Start())
+            bool started;
+            using (ConsoleControlService.EnterProcessCreation())
+            {
+                started = process.Start();
+            }
+
+            if (!started)
             {
                 logger.LogError("Failed to start process for {DisplayName} ({AppId})", app.DisplayName, app.Id);
+                process.Dispose();
                 return Result<Process>.Failure("Process.Start returned false.");
             }
 
@@ -75,7 +82,7 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
 
             AppType.Batch => new ProcessStartInfo
             {
-                FileName = "cmd.exe",
+                FileName = SystemPaths.Cmd,
                 Arguments = BuildBatchArguments(app),
                 WorkingDirectory = workingDirectory,
                 UseShellExecute = false,
@@ -99,7 +106,7 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
 
         return new ProcessStartInfo
         {
-            FileName = "powershell.exe",
+            FileName = SystemPaths.PowerShell,
             Arguments = arguments,
             WorkingDirectory = workingDirectory,
             UseShellExecute = false,
@@ -109,12 +116,13 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
 
     private static string BuildBatchArguments(ManagedAppConfig app)
     {
-        var scriptPath = app.FilePath.Contains(' ')
+        // Without /s, cmd strips the first and last quote on the line whenever it
+        // contains more than two, which breaks a quoted path followed by quoted
+        // arguments. With /s it removes only the outer pair added here.
+        var command = string.IsNullOrEmpty(app.Arguments)
             ? $"\"{app.FilePath}\""
-            : app.FilePath;
+            : $"\"{app.FilePath}\" {app.Arguments}";
 
-        return string.IsNullOrEmpty(app.Arguments)
-            ? $"/c {scriptPath}"
-            : $"/c {scriptPath} {app.Arguments}";
+        return $"/s /c \"{command}\"";
     }
 }

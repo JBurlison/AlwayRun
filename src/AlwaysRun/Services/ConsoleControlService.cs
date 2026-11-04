@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
 
 namespace AlwaysRun.Services;
 
@@ -11,16 +12,41 @@ namespace AlwaysRun.Services;
 internal static class ConsoleControlService
 {
     private const uint CtrlCEvent = 0;
-    private const int StdInputHandle = -10;
     private const short KeyEvent = 0x0001;
     private const ushort VirtualKeyY = 0x59;
     private const ushort VirtualKeyReturn = 0x0D;
+    private const uint GenericRead = 0x80000000;
+    private const uint GenericWrite = 0x40000000;
+    private const uint FileShareRead = 0x1;
+    private const uint FileShareWrite = 0x2;
+    private const uint OpenExisting = 3;
 
+    // AttachConsole and the "ignore Ctrl+C" flag apply to the whole AlwaysRun process.
+    // This gate is held while attached to another app's console, so concurrent Ctrl+C
+    // requests do not fail, and while creating child processes, so a new child never
+    // inherits the attached console or the ignore-Ctrl+C flag.
+    private static readonly SemaphoreSlim ConsoleGate = new(1, 1);
+
+    /// <summary>
+    /// Blocks until no Ctrl+C sequence is in progress. Dispose the result right after
+    /// the child process has been created.
+    /// </summary>
+    public static IDisposable EnterProcessCreation()
+    {
+        ConsoleGate.Wait();
+        return new GateReleaser();
+    }
+
+    /// <summary>
+    /// Sends Ctrl+C, then Y and Enter, to the console of <paramref name="process"/>.
+    /// Returns false if the keys could not be delivered.
+    /// </summary>
     public static async Task<bool> SendCtrlCThenYAsync(
         Process process,
         ILogger logger,
         CancellationToken ct)
     {
+        await ConsoleGate.WaitAsync(ct);
         var attached = false;
         try
         {
@@ -49,10 +75,16 @@ internal static class ConsoleControlService
             // Give cmd/PowerShell time to display its confirmation prompt.
             await Task.Delay(TimeSpan.FromMilliseconds(750), ct);
 
-            var inputHandle = GetStdHandle(StdInputHandle);
-            if (inputHandle == IntPtr.Zero || inputHandle == new IntPtr(-1))
+            // Open the attached console's input buffer directly. The process's
+            // standard input handle can still point at a console from an earlier
+            // attach (or the console AlwaysRun was started from).
+            using var inputHandle = CreateFile("CONIN$", GenericRead | GenericWrite,
+                FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+            if (inputHandle.IsInvalid)
             {
-                logger.LogWarning("Could not obtain the console input handle for PID {ProcessId}", process.Id);
+                var error = Marshal.GetLastWin32Error();
+                logger.LogWarning("Could not open the console input for PID {ProcessId}: {Error}",
+                    process.Id, new Win32Exception(error).Message);
                 return false;
             }
 
@@ -82,6 +114,8 @@ internal static class ConsoleControlService
                 FreeConsole();
                 SetConsoleCtrlHandler(IntPtr.Zero, add: false);
             }
+
+            ConsoleGate.Release();
         }
     }
 
@@ -96,6 +130,19 @@ internal static class ConsoleControlService
             UnicodeChar = character
         }
     };
+
+    private sealed class GateReleaser : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                ConsoleGate.Release();
+            }
+        }
+    }
 
     [StructLayout(LayoutKind.Explicit, CharSet = CharSet.Unicode, Size = 20)]
     private struct InputRecord
@@ -131,13 +178,20 @@ internal static class ConsoleControlService
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetConsoleCtrlHandler(IntPtr handlerRoutine, bool add);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GetStdHandle(int standardHandle);
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
 
     [DllImport("kernel32.dll", EntryPoint = "WriteConsoleInputW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WriteConsoleInput(
-        IntPtr consoleInput,
+        SafeFileHandle consoleInput,
         InputRecord[] buffer,
         uint length,
         out uint eventsWritten);
