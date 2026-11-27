@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using AlwaysRun.Models;
 using AlwaysRun.Services;
@@ -18,6 +19,7 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
     private readonly ILogger<AddEditAppViewModel> _logger;
 
     private Guid _editingId = Guid.Empty;
+    private string? _lastAutoWorkingDirectory;
 
     [ObservableProperty]
     private bool _isEditMode;
@@ -44,10 +46,16 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
     private int _restartDelaySeconds = 2;
 
     [ObservableProperty]
+    private string _restartDelaySecondsText = "2";
+
+    [ObservableProperty]
     private bool _scheduledRestartEnabled;
 
     [ObservableProperty]
     private int _scheduledRestartIntervalHours = 24;
+
+    [ObservableProperty]
+    private string _scheduledRestartIntervalHoursText = "24";
 
     [ObservableProperty]
     private ScheduledRestartMethod _scheduledRestartMethod;
@@ -57,6 +65,9 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
 
     public IReadOnlyList<ScheduledRestartMethod> ScheduledRestartMethods { get; } =
         Enum.GetValues<ScheduledRestartMethod>();
+
+    public bool IsGracefulCommandSelected =>
+        ScheduledRestartEnabled && ScheduledRestartMethod == ScheduledRestartMethod.GracefulCommand;
 
     [ObservableProperty]
     private bool _showPowerShellBypass;
@@ -102,18 +113,59 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
         ValidateForm();
     }
 
-    partial void OnDisplayNameChanged(string value)
+    partial void OnDisplayNameChanged(string value) => ValidateForm();
+
+    partial void OnWorkingDirectoryChanged(string value) => ValidateForm();
+
+    partial void OnRestartDelaySecondsChanged(int value)
     {
+        var text = value.ToString(CultureInfo.InvariantCulture);
+        if (!string.Equals(RestartDelaySecondsText, text, StringComparison.Ordinal))
+        {
+            RestartDelaySecondsText = text;
+        }
         ValidateForm();
     }
 
-    partial void OnRestartDelaySecondsChanged(int value) => ValidateForm();
+    partial void OnRestartDelaySecondsTextChanged(string value)
+    {
+        if (TryParseInt(value, out var parsed))
+        {
+            RestartDelaySeconds = parsed;
+        }
+        ValidateForm();
+    }
 
-    partial void OnScheduledRestartEnabledChanged(bool value) => ValidateForm();
+    partial void OnScheduledRestartEnabledChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsGracefulCommandSelected));
+        ValidateForm();
+    }
 
-    partial void OnScheduledRestartIntervalHoursChanged(int value) => ValidateForm();
+    partial void OnScheduledRestartIntervalHoursChanged(int value)
+    {
+        var text = value.ToString(CultureInfo.InvariantCulture);
+        if (!string.Equals(ScheduledRestartIntervalHoursText, text, StringComparison.Ordinal))
+        {
+            ScheduledRestartIntervalHoursText = text;
+        }
+        ValidateForm();
+    }
 
-    partial void OnScheduledRestartMethodChanged(ScheduledRestartMethod value) => ValidateForm();
+    partial void OnScheduledRestartIntervalHoursTextChanged(string value)
+    {
+        if (TryParseInt(value, out var parsed))
+        {
+            ScheduledRestartIntervalHours = parsed;
+        }
+        ValidateForm();
+    }
+
+    partial void OnScheduledRestartMethodChanged(ScheduledRestartMethod value)
+    {
+        OnPropertyChanged(nameof(IsGracefulCommandSelected));
+        ValidateForm();
+    }
 
     partial void OnGracefulShutdownCommandChanged(string? value) => ValidateForm();
 
@@ -123,17 +175,25 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
     public void LoadFromConfig(ManagedAppConfig config)
     {
         _editingId = config.Id;
+        var fileDirectory = Path.GetDirectoryName(config.FilePath);
+        _lastAutoWorkingDirectory = string.Equals(config.WorkingDirectory, fileDirectory, StringComparison.OrdinalIgnoreCase)
+            ? fileDirectory
+            : null;
+
         DisplayName = config.DisplayName;
         FilePath = config.FilePath;
         Arguments = config.Arguments;
         WorkingDirectory = config.WorkingDirectory;
         UsePowerShellBypass = config.UsePowerShellBypass;
         RestartDelaySeconds = config.RestartDelaySeconds;
+        RestartDelaySecondsText = config.RestartDelaySeconds.ToString(CultureInfo.InvariantCulture);
         ScheduledRestartEnabled = config.ScheduledRestartEnabled;
         ScheduledRestartIntervalHours = config.ScheduledRestartIntervalHours;
+        ScheduledRestartIntervalHoursText = config.ScheduledRestartIntervalHours.ToString(CultureInfo.InvariantCulture);
         ScheduledRestartMethod = config.ScheduledRestartMethod;
         GracefulShutdownCommand = config.GracefulShutdownCommand;
         UpdateAppType();
+        ValidateForm();
     }
 
     [RelayCommand]
@@ -200,6 +260,7 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
         if (dialog.ShowDialog() == true)
         {
             WorkingDirectory = dialog.FolderName;
+            _lastAutoWorkingDirectory = null;
         }
     }
 
@@ -213,22 +274,27 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
             return;
         }
 
-        var appType = _validationService.ResolveAppType(FilePath);
+        var trimmedFilePath = FilePath.Trim();
+        var appType = _validationService.ResolveAppType(trimmedFilePath);
+        TryParseInt(RestartDelaySecondsText, out var restartDelay);
+        var intervalHours = TryParseInt(ScheduledRestartIntervalHoursText, out var parsedInterval)
+            ? parsedInterval
+            : ScheduledRestartIntervalHours;
 
         ResultConfig = new ManagedAppConfig
         {
             Id = IsEditMode ? _editingId : Guid.NewGuid(),
             DisplayName = DisplayName.Trim(),
-            FilePath = FilePath.Trim(),
+            FilePath = trimmedFilePath,
             Arguments = string.IsNullOrWhiteSpace(Arguments) ? null : Arguments.Trim(),
             WorkingDirectory = WorkingDirectory.Trim(),
             AppType = appType,
             IsPaused = false,
             UsePowerShellBypass = appType == AppType.PowerShell && UsePowerShellBypass,
-            RestartDelaySeconds = Math.Clamp(RestartDelaySeconds,
+            RestartDelaySeconds = Math.Clamp(restartDelay,
                 ManagedAppConfig.MinRestartDelaySeconds, ManagedAppConfig.MaxRestartDelaySeconds),
             ScheduledRestartEnabled = ScheduledRestartEnabled,
-            ScheduledRestartIntervalHours = Math.Clamp(ScheduledRestartIntervalHours,
+            ScheduledRestartIntervalHours = Math.Clamp(intervalHours,
                 ManagedAppConfig.MinScheduledRestartIntervalHours, ManagedAppConfig.MaxScheduledRestartIntervalHours),
             ScheduledRestartMethod = ScheduledRestartMethod,
             GracefulShutdownCommand = string.IsNullOrWhiteSpace(GracefulShutdownCommand)
@@ -262,64 +328,59 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
         var nameResult = _validationService.ValidateDisplayName(DisplayName);
         if (!nameResult.IsSuccess)
         {
-            ValidationError = nameResult.Error;
-            HasValidationError = true;
-            SaveCommand.NotifyCanExecuteChanged();
-            return false;
+            return SetValidationError(nameResult.Error);
         }
 
         // Validate file path
         if (string.IsNullOrWhiteSpace(FilePath))
         {
-            ValidationError = "Please select a file.";
-            HasValidationError = true;
-            SaveCommand.NotifyCanExecuteChanged();
-            return false;
+            return SetValidationError("Please select a file.");
         }
 
-        var fileResult = _validationService.ValidateManagedApp(FilePath);
+        var fileResult = _validationService.ValidateManagedApp(FilePath.Trim());
         if (!fileResult.IsSuccess)
         {
-            ValidationError = fileResult.Error;
-            HasValidationError = true;
-            SaveCommand.NotifyCanExecuteChanged();
-            return false;
+            return SetValidationError(fileResult.Error);
         }
 
-        if (RestartDelaySeconds is < ManagedAppConfig.MinRestartDelaySeconds
-            or > ManagedAppConfig.MaxRestartDelaySeconds)
+        // Validate working directory if provided
+        if (!string.IsNullOrWhiteSpace(WorkingDirectory))
         {
-            ValidationError = $"The restart delay must be between {ManagedAppConfig.MinRestartDelaySeconds} " +
-                              $"and {ManagedAppConfig.MaxRestartDelaySeconds} seconds.";
-            HasValidationError = true;
-            SaveCommand.NotifyCanExecuteChanged();
-            return false;
+            var trimmedWorkingDir = WorkingDirectory.Trim();
+            if (!Directory.Exists(trimmedWorkingDir))
+            {
+                return SetValidationError($"Working directory not found: {trimmedWorkingDir}");
+            }
         }
 
-        if (ScheduledRestartEnabled && ScheduledRestartIntervalHours < ManagedAppConfig.MinScheduledRestartIntervalHours)
+        // Validate restart delay from raw text so invalid/empty input cannot silently save a stale int.
+        if (!TryParseInt(RestartDelaySecondsText, out var restartDelay) ||
+            restartDelay is < ManagedAppConfig.MinRestartDelaySeconds
+                or > ManagedAppConfig.MaxRestartDelaySeconds)
         {
-            ValidationError = "The scheduled restart interval must be at least 1 hour.";
-            HasValidationError = true;
-            SaveCommand.NotifyCanExecuteChanged();
-            return false;
+            return SetValidationError(
+                $"The restart delay must be a whole number between {ManagedAppConfig.MinRestartDelaySeconds} " +
+                $"and {ManagedAppConfig.MaxRestartDelaySeconds} seconds.");
         }
 
-        if (ScheduledRestartEnabled && ScheduledRestartIntervalHours > ManagedAppConfig.MaxScheduledRestartIntervalHours)
+        if (ScheduledRestartEnabled)
         {
-            ValidationError = "The scheduled restart interval cannot exceed 720 hours (30 days).";
-            HasValidationError = true;
-            SaveCommand.NotifyCanExecuteChanged();
-            return false;
-        }
+            if (!TryParseInt(ScheduledRestartIntervalHoursText, out var intervalHours) ||
+                intervalHours < ManagedAppConfig.MinScheduledRestartIntervalHours)
+            {
+                return SetValidationError("The scheduled restart interval must be a whole number of at least 1 hour.");
+            }
 
-        if (ScheduledRestartEnabled &&
-            ScheduledRestartMethod == ScheduledRestartMethod.GracefulCommand &&
-            string.IsNullOrWhiteSpace(GracefulShutdownCommand))
-        {
-            ValidationError = "Enter a graceful shutdown command, or choose ForceKill.";
-            HasValidationError = true;
-            SaveCommand.NotifyCanExecuteChanged();
-            return false;
+            if (intervalHours > ManagedAppConfig.MaxScheduledRestartIntervalHours)
+            {
+                return SetValidationError("The scheduled restart interval cannot exceed 720 hours (30 days).");
+            }
+
+            if (ScheduledRestartMethod == ScheduledRestartMethod.GracefulCommand &&
+                string.IsNullOrWhiteSpace(GracefulShutdownCommand))
+            {
+                return SetValidationError("Enter a graceful shutdown command, or choose ForceKill or CtrlCThenY.");
+            }
         }
 
         ValidationError = null;
@@ -327,6 +388,17 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
         SaveCommand.NotifyCanExecuteChanged();
         return true;
     }
+
+    private bool SetValidationError(string? message)
+    {
+        ValidationError = message;
+        HasValidationError = true;
+        SaveCommand.NotifyCanExecuteChanged();
+        return false;
+    }
+
+    private static bool TryParseInt(string? text, out int value) =>
+        int.TryParse(text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
 
     private void UpdateAppType()
     {
@@ -342,14 +414,20 @@ public sealed partial class AddEditAppViewModel : ViewModelBase
 
     private void UpdateWorkingDirectoryFromFilePath()
     {
-        if (string.IsNullOrEmpty(FilePath)) return;
-
-        // Only auto-update if working directory is empty or matches old file's directory
-        if (string.IsNullOrEmpty(WorkingDirectory))
+        if (string.IsNullOrWhiteSpace(FilePath))
         {
-            var directory = Path.GetDirectoryName(FilePath);
+            return;
+        }
+
+        // Only auto-update if working directory is empty or still matches the previous auto-filled directory.
+        if (string.IsNullOrWhiteSpace(WorkingDirectory) ||
+            (_lastAutoWorkingDirectory is not null &&
+             string.Equals(WorkingDirectory.Trim(), _lastAutoWorkingDirectory, StringComparison.OrdinalIgnoreCase)))
+        {
+            var directory = Path.GetDirectoryName(FilePath.Trim());
             if (!string.IsNullOrEmpty(directory))
             {
+                _lastAutoWorkingDirectory = directory;
                 WorkingDirectory = directory;
             }
         }

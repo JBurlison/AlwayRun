@@ -67,19 +67,19 @@ public sealed partial class ManagedAppViewModel : ViewModelBase
     /// <summary>
     /// Gets the formatted last start time for display.
     /// </summary>
-    public string LastStartTimeDisplay => 
+    public string LastStartTimeDisplay =>
         LastStartTime?.ToLocalTime().ToString("g") ?? "Never";
 
     /// <summary>
     /// Gets the formatted last exit time for display.
     /// </summary>
-    public string LastExitTimeDisplay => 
+    public string LastExitTimeDisplay =>
         LastExitTime?.ToLocalTime().ToString("g") ?? "Never";
 
     /// <summary>
     /// Gets the last exit code for display.
     /// </summary>
-    public string LastExitCodeDisplay => 
+    public string LastExitCodeDisplay =>
         LastExitCode?.ToString() ?? "-";
 
     public string ScheduledRestartDisplay => ScheduledRestartEnabled
@@ -122,24 +122,12 @@ public sealed partial class ManagedAppViewModel : ViewModelBase
     /// </summary>
     public bool CanStop => Status is AppStatus.Running or AppStatus.Starting;
 
-    /// <summary>
-    /// Gets whether the app can be paused.
-    /// </summary>
-    public bool CanPause => Status is not AppStatus.Paused;
-
-    /// <summary>
-    /// Gets whether the app can be resumed.
-    /// </summary>
-    public bool CanResume => Status is AppStatus.Paused;
-
     partial void OnStatusChanged(AppStatus value)
     {
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(StatusBrush));
         OnPropertyChanged(nameof(CanStart));
         OnPropertyChanged(nameof(CanStop));
-        OnPropertyChanged(nameof(CanPause));
-        OnPropertyChanged(nameof(CanResume));
     }
 
     partial void OnLastStartTimeChanged(DateTimeOffset? value)

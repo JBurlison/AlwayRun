@@ -48,11 +48,22 @@ internal static class ConsoleControlService
     {
         await ConsoleGate.WaitAsync(ct);
         var attached = false;
+        var ctrlHandlerAdded = false;
         try
         {
+            if (HasExited(process))
+            {
+                return true;
+            }
+
             if (!AttachConsole((uint)process.Id))
             {
                 var error = Marshal.GetLastWin32Error();
+                if (HasExited(process))
+                {
+                    return true;
+                }
+
                 logger.LogWarning("Could not attach to PID {ProcessId} console: {Error}",
                     process.Id, new Win32Exception(error).Message);
                 return false;
@@ -62,18 +73,49 @@ internal static class ConsoleControlService
 
             // Prevent AlwaysRun itself from receiving the Ctrl+C event while it is
             // temporarily attached to the managed process's console.
-            SetConsoleCtrlHandler(IntPtr.Zero, add: true);
+            if (!SetConsoleCtrlHandler(IntPtr.Zero, add: true))
+            {
+                var error = Marshal.GetLastWin32Error();
+                logger.LogWarning("Could not ignore Ctrl+C before signaling PID {ProcessId}: {Error}",
+                    process.Id, new Win32Exception(error).Message);
+                return false;
+            }
+
+            ctrlHandlerAdded = true;
 
             if (!GenerateConsoleCtrlEvent(CtrlCEvent, processGroupId: 0))
             {
                 var error = Marshal.GetLastWin32Error();
+                if (HasExited(process))
+                {
+                    return true;
+                }
+
                 logger.LogWarning("Could not send Ctrl+C to PID {ProcessId}: {Error}",
                     process.Id, new Win32Exception(error).Message);
                 return false;
             }
 
-            // Give cmd/PowerShell time to display its confirmation prompt.
-            await Task.Delay(TimeSpan.FromMilliseconds(750), ct);
+            // Give cmd/PowerShell time to display its confirmation prompt, or return
+            // immediately if the process already exited cleanly on Ctrl+C.
+            using (var promptDelay = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                promptDelay.CancelAfter(TimeSpan.FromMilliseconds(750));
+                try
+                {
+                    await process.WaitForExitAsync(promptDelay.Token);
+                    return true;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Process is still running after the brief pause; send Y + Enter.
+                }
+            }
+
+            if (HasExited(process))
+            {
+                return true;
+            }
 
             // Open the attached console's input buffer directly. The process's
             // standard input handle can still point at a console from an earlier
@@ -82,6 +124,11 @@ internal static class ConsoleControlService
                 FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
             if (inputHandle.IsInvalid)
             {
+                if (HasExited(process))
+                {
+                    return true;
+                }
+
                 var error = Marshal.GetLastWin32Error();
                 logger.LogWarning("Could not open the console input for PID {ProcessId}: {Error}",
                     process.Id, new Win32Exception(error).Message);
@@ -99,6 +146,11 @@ internal static class ConsoleControlService
             if (!WriteConsoleInput(inputHandle, input, (uint)input.Length, out var written) ||
                 written != input.Length)
             {
+                if (HasExited(process))
+                {
+                    return true;
+                }
+
                 var error = Marshal.GetLastWin32Error();
                 logger.LogWarning("Could not send Y+Enter to PID {ProcessId}: {Error}",
                     process.Id, new Win32Exception(error).Message);
@@ -112,10 +164,26 @@ internal static class ConsoleControlService
             if (attached)
             {
                 FreeConsole();
+            }
+
+            if (ctrlHandlerAdded)
+            {
                 SetConsoleCtrlHandler(IntPtr.Zero, add: false);
             }
 
             ConsoleGate.Release();
+        }
+    }
+
+    private static bool HasExited(Process process)
+    {
+        try
+        {
+            return process.HasExited;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
         }
     }
 

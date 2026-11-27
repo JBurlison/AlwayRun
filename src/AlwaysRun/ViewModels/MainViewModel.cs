@@ -15,7 +15,7 @@ namespace AlwaysRun.ViewModels;
 /// <summary>
 /// Main view model for the application window.
 /// </summary>
-public sealed partial class MainViewModel : ViewModelBase
+public sealed partial class MainViewModel : ViewModelBase, IDisposable
 {
     private readonly IConfigService _configService;
     private readonly IProcessMonitorService _processMonitor;
@@ -25,7 +25,14 @@ public sealed partial class MainViewModel : ViewModelBase
     private readonly ILogger<MainViewModel> _logger;
     private readonly Func<AddEditAppViewModel> _addEditVmFactory;
 
+    // Serializes config snapshotting + persistence so concurrent fire-and-forget
+    // saves can never overwrite newer settings with an older snapshot.
+    private readonly SemaphoreSlim _saveLock = new(1, 1);
+
     private AppConfiguration _currentConfig = AppConfiguration.CreateDefault();
+    private bool _configLoaded;
+    private bool _suppressAutoStartChanged;
+    private bool _disposed;
 
     [ObservableProperty]
     private ObservableCollection<ManagedAppViewModel> _apps = [];
@@ -84,6 +91,7 @@ public sealed partial class MainViewModel : ViewModelBase
     public async Task InitializeAsync(CancellationToken ct = default)
     {
         IsLoading = true;
+        _configLoaded = false;
         StatusMessage = "Loading configuration...";
 
         try
@@ -92,6 +100,7 @@ public sealed partial class MainViewModel : ViewModelBase
 
             // Load configuration
             _currentConfig = await _configService.LoadAsync(ct);
+            _configLoaded = true;
 
             // Populate apps collection
             Apps.Clear();
@@ -100,10 +109,21 @@ public sealed partial class MainViewModel : ViewModelBase
                 Apps.Add(ManagedAppViewModel.FromConfig(app));
             }
 
-            // Set auto-start state
-            AutoStartEnabled = await _autoStartService.IsEnabledAsync(ct);
+            // Mirror current auto-start registration without triggering the user-toggle handler.
+            var isAutoStartEnabled = await _autoStartService.IsEnabledAsync(ct);
+            SetAutoStartPropertySilently(isAutoStartEnabled);
             ExitOnClose = _currentConfig.ExitOnClose;
             AutoRestartPaused = _currentConfig.AutoRestartPaused;
+
+            // Refresh an enabled task to keep its path up to date and migrate any legacy Run key.
+            if (isAutoStartEnabled)
+            {
+                var refreshResult = await _autoStartService.SetEnabledAsync(true, ct);
+                if (!refreshResult.IsSuccess)
+                {
+                    _logger.LogWarning("Could not refresh auto-start registration: {Error}", refreshResult.Error);
+                }
+            }
 
             // Initialize process monitor
             await _processMonitor.InitializeAsync(_currentConfig.Apps, ct);
@@ -135,10 +155,10 @@ public sealed partial class MainViewModel : ViewModelBase
 
     partial void OnAutoStartEnabledChanged(bool value)
     {
-        // During load this only mirrors the current registration. Re-registering an
-        // enabled task refreshes its path and migrates an old Run key entry, so it
-        // still runs, but without a status message.
-        _ = SetAutoStartAsync(value, reportSuccess: !IsLoading);
+        if (!_suppressAutoStartChanged && !IsLoading)
+        {
+            _ = SetAutoStartAsync(value);
+        }
     }
 
     partial void OnExitOnCloseChanged(bool value)
@@ -157,27 +177,49 @@ public sealed partial class MainViewModel : ViewModelBase
         }
     }
 
-    private async Task SetAutoRestartPausedAsync(bool paused)
+    private void SetAutoStartPropertySilently(bool value)
     {
-        await _processMonitor.SetAutoRestartPausedAsync(paused);
-        await SaveConfigAsync();
-        StatusMessage = paused
-            ? "Automatic restarts paused; running applications were left alone"
-            : "Automatic restarts resumed";
+        _suppressAutoStartChanged = true;
+        try
+        {
+            AutoStartEnabled = value;
+        }
+        finally
+        {
+            _suppressAutoStartChanged = false;
+        }
     }
 
-    private async Task SetAutoStartAsync(bool enabled, bool reportSuccess)
+    private async Task SetAutoRestartPausedAsync(bool paused)
+    {
+        try
+        {
+            await _processMonitor.SetAutoRestartPausedAsync(paused);
+            await SaveConfigAsync();
+            StatusMessage = paused
+                ? "Automatic restarts paused; running applications were left alone"
+                : "Automatic restarts resumed";
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to update automatic restart pause state");
+            StatusMessage = $"Failed to update restart pause: {ex.Message}";
+        }
+    }
+
+    private async Task SetAutoStartAsync(bool enabled)
     {
         var result = await _autoStartService.SetEnabledAsync(enabled);
         if (!result.IsSuccess)
         {
             _logger.LogWarning("Failed to set auto-start: {Error}", result.Error);
+            SetAutoStartPropertySilently(!enabled);
             StatusMessage = $"Failed to update auto-start: {result.Error}";
+            return;
         }
-        else if (reportSuccess)
-        {
-            StatusMessage = enabled ? "Auto-start enabled" : "Auto-start disabled";
-        }
+
+        await SaveConfigAsync();
+        StatusMessage = enabled ? "Auto-start enabled" : "Auto-start disabled";
     }
 
     [RelayCommand]
@@ -319,10 +361,13 @@ public sealed partial class MainViewModel : ViewModelBase
         if (SelectedApp is not { } app) return;
 
         _logger.LogInformation("Starting app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
+        StatusMessage = $"Starting: {app.DisplayName}...";
 
         await _processMonitor.StartAsync(app.Id);
 
-        StatusMessage = $"Starting: {app.DisplayName}";
+        StatusMessage = _processMonitor.GetStatus(app.Id) == AppStatus.Error
+            ? $"Failed to start: {app.DisplayName}"
+            : $"Started: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
 
@@ -373,6 +418,7 @@ public sealed partial class MainViewModel : ViewModelBase
         await _processMonitor.StartAllAsync();
 
         StatusMessage = "All applications started";
+        NotifyAppCommandsCanExecuteChanged();
     }
 
     [RelayCommand]
@@ -384,14 +430,20 @@ public sealed partial class MainViewModel : ViewModelBase
         await _processMonitor.StopAllAsync();
 
         StatusMessage = "All applications stopped";
+        NotifyAppCommandsCanExecuteChanged();
     }
 
     [RelayCommand]
     private async Task PauseAllAsync()
     {
+        if (IsLoading || !_configLoaded)
+        {
+            return;
+        }
+
         _logger.LogInformation("Pausing all applications");
 
-        foreach (var app in Apps)
+        foreach (var app in Apps.ToList())
         {
             if (!app.IsPaused)
             {
@@ -402,14 +454,20 @@ public sealed partial class MainViewModel : ViewModelBase
 
         await SaveConfigAsync();
         StatusMessage = "All applications paused";
+        NotifyAppCommandsCanExecuteChanged();
     }
 
     [RelayCommand]
     private async Task ResumeAllAsync()
     {
+        if (IsLoading || !_configLoaded)
+        {
+            return;
+        }
+
         _logger.LogInformation("Resuming all applications");
 
-        foreach (var app in Apps)
+        foreach (var app in Apps.ToList())
         {
             if (app.IsPaused)
             {
@@ -420,6 +478,7 @@ public sealed partial class MainViewModel : ViewModelBase
 
         await SaveConfigAsync();
         StatusMessage = "All applications resumed";
+        NotifyAppCommandsCanExecuteChanged();
     }
 
     private bool HasSelectedApp() => SelectedApp is not null;
@@ -450,6 +509,7 @@ public sealed partial class MainViewModel : ViewModelBase
         var dispatcher = WpfApplication.Current?.Dispatcher;
         if (dispatcher is null)
         {
+            ApplyStatus(e);
             return;
         }
 
@@ -487,12 +547,21 @@ public sealed partial class MainViewModel : ViewModelBase
 
     private async Task SaveConfigAsync()
     {
+        if (!_configLoaded)
+        {
+            _logger.LogWarning("Skipping configuration save because initial load did not succeed");
+            StatusMessage = "Configuration was not saved because initial load failed";
+            return;
+        }
+
+        await _saveLock.WaitAsync();
         try
         {
             var apps = Apps.Select(a => a.ToConfig()).ToList();
             var config = _currentConfig with
             {
                 Apps = apps,
+                AutoStartEnabled = AutoStartEnabled,
                 ExitOnClose = ExitOnClose,
                 AutoRestartPaused = AutoRestartPaused
             };
@@ -507,6 +576,10 @@ public sealed partial class MainViewModel : ViewModelBase
             _logger.LogError(ex, "Failed to save configuration");
             StatusMessage = "Failed to save configuration";
         }
+        finally
+        {
+            _saveLock.Release();
+        }
     }
 
     /// <summary>
@@ -516,5 +589,17 @@ public sealed partial class MainViewModel : ViewModelBase
     {
         _logger.LogInformation("MainViewModel shutting down");
         await _processMonitor.StopAllAsync();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _processMonitor.StatusChanged -= OnStatusChanged;
+        _saveLock.Dispose();
     }
 }

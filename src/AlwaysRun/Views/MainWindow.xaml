@@ -120,22 +120,23 @@
         
         <!-- Settings Panel -->
         <GroupBox Grid.Row="2" Header="Settings" Margin="5,0,5,5" Padding="5">
-            <StackPanel Orientation="Horizontal">
+            <WrapPanel Orientation="Horizontal">
                 <CheckBox Content="Start with Windows" 
                           IsChecked="{Binding AutoStartEnabled}" 
                           VerticalAlignment="Center"
-                          Margin="0,0,20,0"
+                          Margin="0,2,20,2"
                           ToolTip="Launch AlwaysRun automatically when you log in"/>
                 <CheckBox Content="Exit on close (instead of minimize to tray)" 
                           IsChecked="{Binding ExitOnClose}" 
                           VerticalAlignment="Center"
-                          Margin="0,0,20,0"
+                          Margin="0,2,20,2"
                           ToolTip="When unchecked, closing the window minimizes to system tray"/>
                 <CheckBox Content="Pause automatic restarts"
                           IsChecked="{Binding AutoRestartPaused}"
                           VerticalAlignment="Center"
+                          Margin="0,2,0,2"
                           ToolTip="Leave running applications alone, but do not restart exited applications until unchecked"/>
-            </StackPanel>
+            </WrapPanel>
         </GroupBox>
         
         <!-- Status Bar -->

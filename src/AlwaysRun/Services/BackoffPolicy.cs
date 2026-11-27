@@ -5,6 +5,19 @@ namespace AlwaysRun.Services;
 /// </summary>
 public sealed class BackoffPolicy
 {
+    private readonly TimeProvider _timeProvider;
+
+    public BackoffPolicy() : this(TimeProvider.System)
+    {
+    }
+
+    internal BackoffPolicy(TimeProvider timeProvider)
+    {
+        _timeProvider = timeProvider;
+    }
+
+    internal TimeProvider TimeProvider => _timeProvider;
+
     /// <summary>
     /// Initial delay before first restart attempt.
     /// </summary>
@@ -45,6 +58,10 @@ public sealed class BackoffPolicy
         }
 
         var baseDelay = customInitialDelay ?? InitialDelay;
+        if (baseDelay < TimeSpan.Zero)
+        {
+            baseDelay = TimeSpan.Zero;
+        }
 
         // Never cap below the configured initial delay, so a per-app delay longer
         // than MaxDelay is still honored.
@@ -78,7 +95,7 @@ public sealed class BackoffPolicy
     /// <returns>True if the process has run long enough to reset backoff.</returns>
     public bool ShouldResetAttempts(DateTimeOffset processStartTime)
     {
-        var uptime = DateTimeOffset.UtcNow - processStartTime;
+        var uptime = _timeProvider.GetUtcNow() - processStartTime;
         return uptime >= HealthyResetThreshold;
     }
 }

@@ -11,7 +11,7 @@ namespace AlwaysRun.Services;
 /// <summary>
 /// JSON-based configuration service with atomic writes.
 /// </summary>
-public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigService
+public sealed class ConfigService : IConfigService, IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -23,24 +23,37 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
     };
 
+    private readonly ILogger<ConfigService> _logger;
+    private readonly string _configFilePath;
     private readonly SemaphoreSlim _lock = new(1, 1);
+
+    public ConfigService(ILogger<ConfigService> logger)
+        : this(logger, AppPaths.ConfigFilePath)
+    {
+    }
+
+    internal ConfigService(ILogger<ConfigService> logger, string configFilePath)
+    {
+        _logger = logger;
+        _configFilePath = configFilePath;
+    }
 
     /// <inheritdoc/>
     public async ValueTask<AppConfiguration> LoadAsync(CancellationToken ct = default)
     {
         await _lock.WaitAsync(ct);
-        var filePath = AppPaths.ConfigFilePath;
+        var filePath = _configFilePath;
         try
         {
             if (!File.Exists(filePath))
             {
-                logger.LogInformation("Configuration file not found at {FilePath}, creating default configuration", filePath);
+                _logger.LogInformation("Configuration file not found at {FilePath}, creating default configuration", filePath);
                 var defaultConfig = AppConfiguration.CreateDefault();
                 await SaveInternalAsync(defaultConfig, ct);
                 return defaultConfig;
             }
 
-            logger.LogDebug("Loading configuration from {FilePath}", filePath);
+            _logger.LogDebug("Loading configuration from {FilePath}", filePath);
             var json = await File.ReadAllTextAsync(filePath, ct);
             var repairedLegacyJson = false;
             AppConfiguration? config;
@@ -60,7 +73,7 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
                     throw;
                 }
 
-                logger.LogWarning(firstException,
+                _logger.LogWarning(firstException,
                     "Configuration uses legacy non-standard JSON escaping; repairing it");
                 config = JsonSerializer.Deserialize<AppConfiguration>(repairedJson, JsonOptions);
                 repairedLegacyJson = true;
@@ -68,17 +81,19 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
 
             if (config is null)
             {
-                logger.LogWarning("Configuration file was empty or invalid, returning default configuration");
+                _logger.LogWarning("Configuration file was empty or invalid, returning default configuration");
                 PreserveUnreadableConfig(filePath);
                 return AppConfiguration.CreateDefault();
             }
 
-            // Handle schema migration if needed
-            if (config.SchemaVersion < AppConfiguration.CurrentSchemaVersion || repairedLegacyJson)
+            var needsMigration = config.SchemaVersion < AppConfiguration.CurrentSchemaVersion || repairedLegacyJson;
+            config = NormalizeAndMigrateConfiguration(config, out var wasNormalized);
+
+            if (needsMigration || wasNormalized)
             {
-                logger.LogInformation("Migrating configuration from schema version {OldVersion} to {NewVersion}",
+                _logger.LogInformation(
+                    "Migrating/normalizing configuration (schema {OldVersion} -> {NewVersion})",
                     config.SchemaVersion, AppConfiguration.CurrentSchemaVersion);
-                config = MigrateConfiguration(config);
                 try
                 {
                     await SaveInternalAsync(config, ct);
@@ -87,18 +102,18 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
                 {
                     // A migration write is desirable, but inability to replace an
                     // older protected/locked file must not prevent monitoring.
-                    logger.LogWarning(ex,
+                    _logger.LogWarning(ex,
                         "Configuration was migrated in memory but could not be rewritten; continuing with {AppCount} apps",
                         config.Apps.Count);
                 }
             }
 
-            logger.LogInformation("Loaded configuration with {AppCount} managed applications", config.Apps.Count);
+            _logger.LogInformation("Loaded configuration with {AppCount} managed applications", config.Apps.Count);
             return config;
         }
         catch (JsonException ex)
         {
-            logger.LogError(ex, "Failed to parse configuration file, returning default configuration");
+            _logger.LogError(ex, "Failed to parse configuration file, returning default configuration");
             PreserveUnreadableConfig(filePath);
             return AppConfiguration.CreateDefault();
         }
@@ -119,11 +134,11 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
         {
             var backupPath = $"{filePath}.unreadable-{DateTime.Now:yyyyMMdd-HHmmss}";
             File.Copy(filePath, backupPath, overwrite: true);
-            logger.LogWarning("Saved a copy of the unreadable configuration to {BackupPath}", backupPath);
+            _logger.LogWarning("Saved a copy of the unreadable configuration to {BackupPath}", backupPath);
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Could not back up the unreadable configuration file {FilePath}", filePath);
+            _logger.LogError(ex, "Could not back up the unreadable configuration file {FilePath}", filePath);
         }
     }
 
@@ -143,26 +158,34 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
 
     private async ValueTask SaveInternalAsync(AppConfiguration config, CancellationToken ct)
     {
-        AppPaths.EnsureDirectoriesExist();
-
-        var filePath = AppPaths.ConfigFilePath;
-        var tempPath = filePath + ".tmp";
-
-        logger.LogDebug("Saving configuration to {FilePath} with {AppCount} apps", filePath, config.Apps.Count);
-
-        // Write to temp file first
-        await using (var stream = File.Create(tempPath))
+        var filePath = _configFilePath;
+        var directory = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(directory))
         {
-            await JsonSerializer.SerializeAsync(stream, config, JsonOptions, ct);
+            Directory.CreateDirectory(directory);
         }
+
+        var tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+
+        _logger.LogDebug("Saving configuration to {FilePath} with {AppCount} apps", filePath, config.Apps.Count);
 
         try
         {
+            // Write and flush to disk before replacing the live config file.
+            await using (var stream = new FileStream(
+                tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                bufferSize: 4096, useAsync: true))
+            {
+                await JsonSerializer.SerializeAsync(stream, config, JsonOptions, ct);
+                await stream.FlushAsync(ct);
+                stream.Flush(flushToDisk: true);
+            }
+
             CommitTemporaryFile(tempPath, filePath);
         }
         finally
         {
-            // Do not leave a stale .tmp file after a failed replacement.
+            // Do not leave a stale .tmp file after a failed write or replacement.
             try
             {
                 if (File.Exists(tempPath))
@@ -172,11 +195,11 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
             }
             catch (Exception ex)
             {
-                logger.LogDebug(ex, "Could not remove temporary configuration file {TempPath}", tempPath);
+                _logger.LogDebug(ex, "Could not remove temporary configuration file {TempPath}", tempPath);
             }
         }
 
-        logger.LogInformation("Configuration saved successfully with {AppCount} managed applications", config.Apps.Count);
+        _logger.LogInformation("Configuration saved successfully with {AppCount} managed applications", config.Apps.Count);
     }
 
     private void CommitTemporaryFile(string tempPath, string filePath)
@@ -196,44 +219,102 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
-            logger.LogWarning(ex,
-                "Atomic configuration replacement failed; trying an in-place overwrite");
+            _logger.LogWarning(ex,
+                "Atomic configuration replacement failed; checking attributes and retrying");
         }
 
-        // Some copied configuration files retain a read-only attribute. Clearing
-        // only that attribute and overwriting in place avoids requiring delete ACLs.
+        // Some copied configuration files retain a read-only attribute. Clear it and
+        // retry atomic File.Replace before falling back to an in-place overwrite.
         var attributes = File.GetAttributes(filePath);
         if ((attributes & FileAttributes.ReadOnly) != 0)
         {
             File.SetAttributes(filePath, attributes & ~FileAttributes.ReadOnly);
+            try
+            {
+                File.Replace(tempPath, filePath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                _logger.LogWarning(ex,
+                    "Atomic replacement still failed after clearing ReadOnly; trying in-place overwrite");
+            }
         }
 
         File.Copy(tempPath, filePath, overwrite: true);
         File.Delete(tempPath);
     }
 
-    private static AppConfiguration MigrateConfiguration(AppConfiguration config)
+    private AppConfiguration NormalizeAndMigrateConfiguration(AppConfiguration config, out bool wasNormalized)
     {
-        var migratedApps = config.Apps.Select(app => app with
+        wasNormalized = false;
+
+        var rawApps = config.Apps;
+        if (rawApps is null)
         {
-            ScheduledRestartIntervalHours = app.ScheduledRestartIntervalHours <= 0
+            wasNormalized = true;
+            rawApps = [];
+        }
+
+        var seenIds = new HashSet<Guid>();
+        var normalizedApps = new List<ManagedAppConfig>(rawApps.Count);
+
+        foreach (var app in rawApps)
+        {
+            if (app is null)
+            {
+                wasNormalized = true;
+                continue;
+            }
+
+            var updated = app;
+
+            if (updated.Id == Guid.Empty || !seenIds.Add(updated.Id))
+            {
+                var newId = Guid.NewGuid();
+                seenIds.Add(newId);
+                _logger.LogWarning(
+                    "Application {DisplayName} had an empty or duplicate Id ({OldId}); assigned new Id {NewId}",
+                    updated.DisplayName, updated.Id, newId);
+                updated = updated with { Id = newId };
+                wasNormalized = true;
+            }
+
+            var clampedDelay = Math.Clamp(updated.RestartDelaySeconds,
+                ManagedAppConfig.MinRestartDelaySeconds, ManagedAppConfig.MaxRestartDelaySeconds);
+            if (clampedDelay != updated.RestartDelaySeconds)
+            {
+                updated = updated with { RestartDelaySeconds = clampedDelay };
+                wasNormalized = true;
+            }
+
+            var normalizedInterval = updated.ScheduledRestartIntervalHours <= 0
                 ? 24
-                : app.ScheduledRestartIntervalHours
-        }).ToList();
+                : Math.Clamp(updated.ScheduledRestartIntervalHours,
+                    ManagedAppConfig.MinScheduledRestartIntervalHours,
+                    ManagedAppConfig.MaxScheduledRestartIntervalHours);
+            if (normalizedInterval != updated.ScheduledRestartIntervalHours)
+            {
+                updated = updated with { ScheduledRestartIntervalHours = normalizedInterval };
+                wasNormalized = true;
+            }
+
+            normalizedApps.Add(updated);
+        }
 
         return config with
         {
-            SchemaVersion = AppConfiguration.CurrentSchemaVersion,
-            Apps = migratedApps
+            SchemaVersion = Math.Max(config.SchemaVersion, AppConfiguration.CurrentSchemaVersion),
+            Apps = normalizedApps
         };
     }
 
     /// <summary>
     /// Repairs JSON produced or edited with legacy escaping rules. Only invalid
-    /// backslash escapes inside strings are changed; valid JSON escapes remain
-    /// byte-for-byte equivalent. Non-breaking spaces outside strings become spaces.
+    /// backslash escapes inside strings are changed; valid JSON escapes and comments
+    /// remain intact. Non-breaking spaces outside strings become regular spaces.
     /// </summary>
-    private static string RepairLegacyJson(string json)
+    internal static string RepairLegacyJson(string json)
     {
         var repaired = new StringBuilder(json.Length);
         var insideString = false;
@@ -244,6 +325,43 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
 
             if (!insideString)
             {
+                // Preserve // line comments verbatim so quotes inside comments do not
+                // toggle string state.
+                if (current == '/' && i + 1 < json.Length && json[i + 1] == '/')
+                {
+                    repaired.Append("//");
+                    i += 2;
+                    while (i < json.Length && json[i] is not ('\r' or '\n'))
+                    {
+                        repaired.Append(json[i]);
+                        i++;
+                    }
+                    if (i < json.Length)
+                    {
+                        repaired.Append(json[i]);
+                    }
+                    continue;
+                }
+
+                // Preserve /* ... */ block comments verbatim.
+                if (current == '/' && i + 1 < json.Length && json[i + 1] == '*')
+                {
+                    repaired.Append("/*");
+                    i += 2;
+                    while (i < json.Length)
+                    {
+                        if (json[i] == '*' && i + 1 < json.Length && json[i + 1] == '/')
+                        {
+                            repaired.Append("*/");
+                            i++;
+                            break;
+                        }
+                        repaired.Append(json[i]);
+                        i++;
+                    }
+                    continue;
+                }
+
                 if (current == '\u00A0')
                 {
                     repaired.Append(' ');
@@ -286,5 +404,10 @@ public sealed class ConfigService(ILogger<ConfigService> logger) : IConfigServic
         }
 
         return repaired.ToString();
+    }
+
+    public void Dispose()
+    {
+        _lock.Dispose();
     }
 }

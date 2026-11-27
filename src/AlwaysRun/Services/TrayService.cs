@@ -11,6 +11,7 @@ public sealed class TrayService(ILogger<TrayService> logger) : ITrayService
 {
     private NotifyIcon? _notifyIcon;
     private ContextMenuStrip? _contextMenu;
+    private Icon? _customIcon;
     private bool _disposed;
 
     /// <inheritdoc/>
@@ -51,15 +52,17 @@ public sealed class TrayService(ILogger<TrayService> logger) : ITrayService
             var iconPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Resources", "app.ico");
             if (System.IO.File.Exists(iconPath))
             {
-                _notifyIcon.Icon = new Icon(iconPath);
+                _customIcon = new Icon(iconPath);
+                _notifyIcon.Icon = _customIcon;
             }
             else
             {
                 _notifyIcon.Icon = SystemIcons.Application;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            logger.LogDebug(ex, "Could not load custom tray icon; falling back to system icon");
             _notifyIcon.Icon = SystemIcons.Application;
         }
 
@@ -127,10 +130,14 @@ public sealed class TrayService(ILogger<TrayService> logger) : ITrayService
 
         if (_notifyIcon is not null)
         {
+            _notifyIcon.DoubleClick -= OnNotifyIconDoubleClick;
             _notifyIcon.Visible = false;
             _notifyIcon.Dispose();
             _notifyIcon = null;
         }
+
+        _customIcon?.Dispose();
+        _customIcon = null;
 
         _contextMenu?.Dispose();
         _contextMenu = null;

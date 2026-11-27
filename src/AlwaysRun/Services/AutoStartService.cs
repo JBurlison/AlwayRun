@@ -1,7 +1,6 @@
-using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
-using System.Text;
 using System.Xml.Linq;
 using AlwaysRun.Infrastructure;
 using Microsoft.Extensions.Logging;
@@ -10,20 +9,69 @@ using Microsoft.Win32;
 namespace AlwaysRun.Services;
 
 /// <summary>
-/// Manages auto-start with a Task Scheduler logon task. AlwaysRun requires
-/// administrator rights, and Windows does not launch programs that need elevation
-/// from the Run registry key at logon, so the task runs with highest privileges.
+/// Abstraction over Windows Task Scheduler operations so <see cref="AutoStartService"/>
+/// can be unit-tested without modifying real system tasks.
 /// </summary>
-public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoStartService
+internal interface ITaskSchedulerClient
+{
+    bool TaskExists(string taskName);
+    void RegisterTask(string taskName, string xml);
+    void DeleteTask(string taskName);
+}
+
+/// <summary>
+/// Manages auto-start with a Task Scheduler logon task via the Windows Task Scheduler
+/// COM API (<c>Schedule.Service</c>). Passing task XML directly in memory avoids writing
+/// privileged task definitions to user-writable <c>%TEMP%</c>, and using the user SID
+/// works reliably for local, domain, Microsoft Account, and Entra ID users.
+/// </summary>
+public sealed class AutoStartService : IAutoStartService, IDisposable
 {
     private const string LegacyRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppName = "AlwaysRun";
     private static readonly XNamespace TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+    private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(15);
 
-    // Serializes enable/disable so quick checkbox toggles cannot finish out of order.
+    private readonly ILogger<AutoStartService> _logger;
+    private readonly ITaskSchedulerClient _taskScheduler;
+    private readonly Func<string?> _getProcessPath;
+    private readonly Func<string> _getCurrentUserId;
+    private readonly Func<string> _getTaskName;
+    private readonly Func<bool> _hasLegacyRunEntry;
+    private readonly Action _removeLegacyRunEntry;
+
+    // Serializes enable/disable and status queries so quick toggles cannot race.
     private readonly SemaphoreSlim _lock = new(1, 1);
 
-    private static string TaskName => $"{AppName} ({Environment.UserName})";
+    public AutoStartService(ILogger<AutoStartService> logger)
+        : this(
+            logger,
+            new WindowsTaskSchedulerClient(),
+            () => Environment.ProcessPath,
+            GetCurrentUserSidOrName,
+            () => $"{AppName} ({Environment.UserName})",
+            hasLegacyRunEntry: null,
+            removeLegacyRunEntry: null)
+    {
+    }
+
+    internal AutoStartService(
+        ILogger<AutoStartService> logger,
+        ITaskSchedulerClient taskScheduler,
+        Func<string?> getProcessPath,
+        Func<string> getCurrentUserId,
+        Func<string> getTaskName,
+        Func<bool>? hasLegacyRunEntry = null,
+        Action? removeLegacyRunEntry = null)
+    {
+        _logger = logger;
+        _taskScheduler = taskScheduler;
+        _getProcessPath = getProcessPath;
+        _getCurrentUserId = getCurrentUserId;
+        _getTaskName = getTaskName;
+        _hasLegacyRunEntry = hasLegacyRunEntry ?? HasLegacyRunEntryCore;
+        _removeLegacyRunEntry = removeLegacyRunEntry ?? RemoveLegacyRunEntryCore;
+    }
 
     /// <inheritdoc/>
     public async ValueTask<Result> SetEnabledAsync(bool enabled, CancellationToken ct = default)
@@ -31,19 +79,27 @@ public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoSt
         await _lock.WaitAsync(ct);
         try
         {
-            var result = enabled ? await RegisterTaskAsync(ct) : await DeleteTaskAsync(ct);
+            var result = enabled
+                ? await RegisterTaskAsync(ct)
+                : await DeleteTaskAsync(ct);
+
             if (result.IsSuccess)
             {
                 // Older versions used the Run key, which never starts an elevated app.
-                RemoveLegacyRunEntry();
+                _removeLegacyRunEntry();
             }
 
             return result;
         }
+        catch (TimeoutException ex)
+        {
+            _logger.LogError(ex, "Timed out waiting for Task Scheduler while updating auto-start");
+            return Result.Failure("Task Scheduler did not respond in time.");
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Unexpected error when updating auto-start");
-            return Result.Failure($"Unexpected error: {ex.Message}");
+            _logger.LogError(ex, "Unexpected error when updating auto-start");
+            return Result.Failure($"Task Scheduler error: {ex.Message}");
         }
         finally
         {
@@ -54,86 +110,93 @@ public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoSt
     /// <inheritdoc/>
     public async ValueTask<bool> IsEnabledAsync(CancellationToken ct = default)
     {
+        await _lock.WaitAsync(ct);
         try
         {
-            var (exitCode, _) = await RunSchtasksAsync(["/Query", "/TN", TaskName], ct);
-            var isEnabled = exitCode == 0 || HasLegacyRunEntry();
-            logger.LogDebug("Auto-start is {Status}", isEnabled ? "enabled" : "disabled");
+            var taskName = _getTaskName();
+            var taskExists = await RunWithTimeoutAsync(() => _taskScheduler.TaskExists(taskName), ct);
+            var isEnabled = taskExists || _hasLegacyRunEntry();
+            _logger.LogDebug("Auto-start is {Status}", isEnabled ? "enabled" : "disabled");
             return isEnabled;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Failed to check auto-start status");
+            _logger.LogError(ex, "Failed to check auto-start status");
             return false;
+        }
+        finally
+        {
+            _lock.Release();
         }
     }
 
     private async Task<Result> RegisterTaskAsync(CancellationToken ct)
     {
-        var exePath = Environment.ProcessPath;
+        var exePath = _getProcessPath();
         if (string.IsNullOrEmpty(exePath))
         {
-            logger.LogError("Could not determine application executable path");
+            _logger.LogError("Could not determine application executable path");
             return Result.Failure("Could not determine application path.");
         }
 
-        string userName;
-        using (var identity = WindowsIdentity.GetCurrent())
-        {
-            userName = identity.Name;
-        }
+        var userId = _getCurrentUserId();
+        var taskName = _getTaskName();
+        var xml = BuildTaskXml(exePath, userId);
 
-        var xmlPath = Path.Combine(Path.GetTempPath(), $"AlwaysRun-task-{Guid.NewGuid():N}.xml");
-        try
+        await RunWithTimeoutAsync(() =>
         {
-            // schtasks reads task XML reliably only as UTF-16.
-            await File.WriteAllTextAsync(xmlPath, BuildTaskXml(exePath, userName), Encoding.Unicode, ct);
+            _taskScheduler.RegisterTask(taskName, xml);
+            return true;
+        }, ct);
 
-            var (exitCode, output) = await RunSchtasksAsync(
-                ["/Create", "/TN", TaskName, "/XML", xmlPath, "/F"], ct);
-            if (exitCode != 0)
-            {
-                logger.LogError("schtasks failed to create {TaskName} (exit code {ExitCode}): {Output}",
-                    TaskName, exitCode, output);
-                return Result.Failure($"Task Scheduler could not create the auto-start task: {output}");
-            }
-
-            logger.LogInformation("Auto-start enabled. Registered logon task {TaskName} for {ExePath}",
-                TaskName, exePath);
-            return Result.Success();
-        }
-        finally
-        {
-            try
-            {
-                File.Delete(xmlPath);
-            }
-            catch (Exception ex)
-            {
-                logger.LogDebug(ex, "Could not delete temporary task file {XmlPath}", xmlPath);
-            }
-        }
+        _logger.LogInformation("Auto-start enabled. Registered logon task {TaskName} for {ExePath}",
+            taskName, exePath);
+        return Result.Success();
     }
 
     private async Task<Result> DeleteTaskAsync(CancellationToken ct)
     {
-        var (queryExitCode, _) = await RunSchtasksAsync(["/Query", "/TN", TaskName], ct);
-        if (queryExitCode != 0)
+        var taskName = _getTaskName();
+        var deleted = await RunWithTimeoutAsync(() =>
         {
-            logger.LogInformation("Auto-start disabled. No logon task {TaskName} was registered", TaskName);
+            if (!_taskScheduler.TaskExists(taskName))
+            {
+                return false;
+            }
+
+            _taskScheduler.DeleteTask(taskName);
+            return true;
+        }, ct);
+
+        if (!deleted)
+        {
+            _logger.LogInformation("Auto-start disabled. No logon task {TaskName} was registered", taskName);
             return Result.Success();
         }
 
-        var (exitCode, output) = await RunSchtasksAsync(["/Delete", "/TN", TaskName, "/F"], ct);
-        if (exitCode != 0)
-        {
-            logger.LogError("schtasks failed to delete {TaskName} (exit code {ExitCode}): {Output}",
-                TaskName, exitCode, output);
-            return Result.Failure($"Task Scheduler could not remove the auto-start task: {output}");
-        }
-
-        logger.LogInformation("Auto-start disabled. Removed logon task {TaskName}", TaskName);
+        _logger.LogInformation("Auto-start disabled. Removed logon task {TaskName}", taskName);
         return Result.Success();
+    }
+
+    private static async Task<T> RunWithTimeoutAsync<T>(Func<T> action, CancellationToken ct)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(OperationTimeout);
+
+        try
+        {
+            return await Task.Run(action, ct).WaitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("The Task Scheduler operation timed out.");
+        }
+    }
+
+    private static string GetCurrentUserSidOrName()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User?.Value ?? identity.Name;
     }
 
     /// <summary>
@@ -142,7 +205,7 @@ public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoSt
     /// supervisor: a 72-hour run limit, not starting on battery, and below-normal
     /// priority (which every managed app would inherit).
     /// </summary>
-    private static string BuildTaskXml(string exePath, string userName)
+    internal static string BuildTaskXml(string exePath, string userId)
     {
         var ns = TaskNamespace;
         var task = new XElement(ns + "Task",
@@ -152,11 +215,11 @@ public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoSt
             new XElement(ns + "Triggers",
                 new XElement(ns + "LogonTrigger",
                     new XElement(ns + "Enabled", "true"),
-                    new XElement(ns + "UserId", userName))),
+                    new XElement(ns + "UserId", userId))),
             new XElement(ns + "Principals",
                 new XElement(ns + "Principal",
                     new XAttribute("id", "Author"),
-                    new XElement(ns + "UserId", userName),
+                    new XElement(ns + "UserId", userId),
                     new XElement(ns + "LogonType", "InteractiveToken"),
                     new XElement(ns + "RunLevel", "HighestAvailable"))),
             new XElement(ns + "Settings",
@@ -174,35 +237,7 @@ public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoSt
         return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" + Environment.NewLine + task;
     }
 
-    private static async Task<(int ExitCode, string Output)> RunSchtasksAsync(
-        IReadOnlyList<string> arguments,
-        CancellationToken ct)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = SystemPaths.Schtasks,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        foreach (var argument in arguments)
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        using var process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("Could not start schtasks.exe.");
-
-        var standardOutput = process.StandardOutput.ReadToEndAsync(ct);
-        var standardError = process.StandardError.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct);
-
-        var output = $"{await standardOutput}{await standardError}".Trim();
-        return (process.ExitCode, output);
-    }
-
-    private bool HasLegacyRunEntry()
+    private bool HasLegacyRunEntryCore()
     {
         try
         {
@@ -211,12 +246,12 @@ public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoSt
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Could not read the legacy Run key entry");
+            _logger.LogWarning(ex, "Could not read the legacy Run key entry");
             return false;
         }
     }
 
-    private void RemoveLegacyRunEntry()
+    private void RemoveLegacyRunEntryCore()
     {
         try
         {
@@ -224,12 +259,119 @@ public sealed class AutoStartService(ILogger<AutoStartService> logger) : IAutoSt
             if (key?.GetValue(AppName) is not null)
             {
                 key.DeleteValue(AppName, throwOnMissingValue: false);
-                logger.LogInformation("Removed legacy Run key entry {KeyPath}\\{AppName}", LegacyRunKeyPath, AppName);
+                _logger.LogInformation("Removed legacy Run key entry {KeyPath}\\{AppName}", LegacyRunKeyPath, AppName);
             }
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Could not remove the legacy Run key entry");
+            _logger.LogWarning(ex, "Could not remove the legacy Run key entry");
+        }
+    }
+
+    public void Dispose()
+    {
+        _lock.Dispose();
+    }
+
+    private sealed class WindowsTaskSchedulerClient : ITaskSchedulerClient
+    {
+        private const int TaskCreateOrUpdate = 6;
+        private const int TaskLogonInteractiveToken = 3;
+        private const int HResultFileNotFound = unchecked((int)0x80070002);
+        private const int HResultPathNotFound = unchecked((int)0x80070003);
+
+        public bool TaskExists(string taskName) => WithRootFolder(folder =>
+        {
+            object? task = null;
+            try
+            {
+                task = folder.GetTask(taskName);
+                return task is not null;
+            }
+            catch (FileNotFoundException)
+            {
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (COMException ex) when (ex.HResult is HResultFileNotFound or HResultPathNotFound)
+            {
+                return false;
+            }
+            finally
+            {
+                ReleaseComObject(task);
+            }
+        });
+
+        public void RegisterTask(string taskName, string xml) => WithRootFolder(folder =>
+        {
+            object? registered = null;
+            try
+            {
+                registered = folder.RegisterTask(
+                    taskName,
+                    xml,
+                    TaskCreateOrUpdate,
+                    null,
+                    null,
+                    TaskLogonInteractiveToken,
+                    null);
+            }
+            finally
+            {
+                ReleaseComObject(registered);
+            }
+            return true;
+        });
+
+        public void DeleteTask(string taskName) => WithRootFolder(folder =>
+        {
+            try
+            {
+                folder.DeleteTask(taskName, 0);
+            }
+            catch (FileNotFoundException)
+            {
+                // Already deleted.
+            }
+            catch (COMException ex) when (ex.HResult is HResultFileNotFound or HResultPathNotFound)
+            {
+                // Already deleted.
+            }
+            return true;
+        });
+
+        private static T WithRootFolder<T>(Func<dynamic, T> action)
+        {
+            var schedulerType = Type.GetTypeFromProgID("Schedule.Service")
+                ?? throw new InvalidOperationException("Windows Task Scheduler COM service is unavailable.");
+
+            dynamic? service = null;
+            dynamic? rootFolder = null;
+            try
+            {
+                service = Activator.CreateInstance(schedulerType)
+                    ?? throw new InvalidOperationException("Could not create Task Scheduler COM instance.");
+                service.Connect();
+                rootFolder = service.GetFolder("\\");
+                return action(rootFolder);
+            }
+            finally
+            {
+                ReleaseComObject(rootFolder);
+                ReleaseComObject(service);
+            }
+        }
+
+        private static void ReleaseComObject(object? obj)
+        {
+            if (obj is not null && Marshal.IsComObject(obj))
+            {
+                Marshal.FinalReleaseComObject(obj);
+            }
         }
     }
 }

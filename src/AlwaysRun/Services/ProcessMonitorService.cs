@@ -1,87 +1,98 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using AlwaysRun.Infrastructure;
 using AlwaysRun.Models;
 using Microsoft.Extensions.Logging;
 
 namespace AlwaysRun.Services;
 
 /// <summary>
-/// Internal state for a monitored application.
+/// Internal state for a monitored application. All mutable members are guarded by
+/// <see cref="ProcessMonitorService"/>'s synchronization lock.
 /// </summary>
-internal sealed class MonitoredAppState : IDisposable
+internal sealed class MonitoredAppState
 {
     public required ManagedAppConfig Config { get; set; }
     public Process? Process { get; set; }
+    public Process? StoppingProcess { get; set; }
+    public Process? GracefulCommandProcess { get; set; }
     public AppStatus Status { get; set; } = AppStatus.Stopped;
     public int AttemptCount { get; set; }
     public DateTimeOffset? LastStartTime { get; set; }
     public DateTimeOffset? LastExitTime { get; set; }
     public int? LastExitCode { get; set; }
     public string? LastError { get; set; }
-    public CancellationTokenSource? RestartCts { get; set; }
-    public Task? RestartTask { get; set; }
-    public CancellationTokenSource? ScheduledRestartCts { get; set; }
-    public Task? ScheduledRestartTask { get; set; }
+    public CancellationTokenSource? RestartCts;
+    public CancellationTokenSource? ScheduledRestartCts;
+    public CancellationTokenSource? ActiveScheduledRestartCts;
+    public Task? ActiveScheduledRestartTask { get; set; }
     public bool IsRemoved { get; set; }
 
     /// <summary>
-    /// Incremented by every manual stop, pause, or removal. A scheduled restart that
-    /// is already stopping the app only starts it again if this has not changed.
+    /// Incremented by every manual stop, pause, or removal. In-flight launches,
+    /// queued crash restarts, and scheduled restarts only proceed if this has not changed.
     /// </summary>
     public int StopVersion { get; set; }
-
-    public void Dispose()
-    {
-        IsRemoved = true;
-
-        RestartCts?.Cancel();
-        RestartCts?.Dispose();
-        RestartCts = null;
-
-        ScheduledRestartCts?.Cancel();
-        ScheduledRestartCts?.Dispose();
-        ScheduledRestartCts = null;
-
-        // Detach before killing so the Exited callback does not treat this as a crash.
-        var process = Process;
-        Process = null;
-
-        try
-        {
-            if (process is { HasExited: false })
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // Ignore kill errors during dispose
-        }
-
-        process?.Dispose();
-    }
 }
 
 /// <summary>
 /// Manages process monitoring, exit handling, and restart scheduling with exponential backoff.
 /// </summary>
-public sealed class ProcessMonitorService(
-    IProcessLauncher processLauncher,
-    IRecoveryLogService recoveryLog,
-    BackoffPolicy backoffPolicy,
-    ILogger<ProcessMonitorService> logger) : IProcessMonitorService, IDisposable
+public sealed class ProcessMonitorService : IProcessMonitorService, IDisposable
 {
-    private static readonly TimeSpan GracefulStopTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan MinimumScheduledRestartDelay = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan DefaultGracefulStopTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DefaultMinimumScheduledRestartDelay = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan KillWaitTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly IProcessLauncher _processLauncher;
+    private readonly IRecoveryLogService _recoveryLog;
+    private readonly BackoffPolicy _backoffPolicy;
+    private readonly ILogger<ProcessMonitorService> _logger;
+    private readonly TimeSpan _gracefulStopTimeout;
+    private readonly TimeSpan _minimumScheduledRestartDelay;
+    private readonly Func<Process, ILogger, CancellationToken, Task<bool>> _ctrlCSender;
 
     private readonly ConcurrentDictionary<Guid, MonitoredAppState> _apps = new();
 
-    // Guards status transitions and ownership of MonitoredAppState.Process. Never
-    // raise StatusChanged while holding it: handlers may wait on the UI thread.
+    // Guards all MonitoredAppState mutations, status transitions, CTS ownership, and
+    // Process ownership. Never raise StatusChanged or cancel/dispose CTSs while holding it.
     private readonly object _lock = new();
-    private volatile bool _disposed;
-    private volatile bool _autoRestartPaused;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private bool _disposed;
+    private bool _autoRestartPaused;
+
+    public ProcessMonitorService(
+        IProcessLauncher processLauncher,
+        IRecoveryLogService recoveryLog,
+        BackoffPolicy backoffPolicy,
+        ILogger<ProcessMonitorService> logger)
+        : this(
+            processLauncher,
+            recoveryLog,
+            backoffPolicy,
+            logger,
+            DefaultGracefulStopTimeout,
+            DefaultMinimumScheduledRestartDelay,
+            ConsoleControlService.SendCtrlCThenYAsync)
+    {
+    }
+
+    internal ProcessMonitorService(
+        IProcessLauncher processLauncher,
+        IRecoveryLogService recoveryLog,
+        BackoffPolicy backoffPolicy,
+        ILogger<ProcessMonitorService> logger,
+        TimeSpan gracefulStopTimeout,
+        TimeSpan minimumScheduledRestartDelay,
+        Func<Process, ILogger, CancellationToken, Task<bool>> ctrlCSender)
+    {
+        _processLauncher = processLauncher;
+        _recoveryLog = recoveryLog;
+        _backoffPolicy = backoffPolicy;
+        _logger = logger;
+        _gracefulStopTimeout = gracefulStopTimeout;
+        _minimumScheduledRestartDelay = minimumScheduledRestartDelay;
+        _ctrlCSender = ctrlCSender;
+    }
 
     /// <inheritdoc/>
     public event EventHandler<AppStatusChangedEventArgs>? StatusChanged;
@@ -89,19 +100,29 @@ public sealed class ProcessMonitorService(
     /// <inheritdoc/>
     public Task InitializeAsync(IEnumerable<ManagedAppConfig> apps, CancellationToken ct = default)
     {
-        foreach (var app in apps)
+        ct.ThrowIfCancellationRequested();
+
+        lock (_lock)
         {
-            var state = new MonitoredAppState
+            if (_disposed)
             {
-                Config = app,
-                Status = app.IsPaused ? AppStatus.Paused : AppStatus.Stopped,
-                LastStartTime = app.LastStartTime,
-                LastExitTime = app.LastExitTime,
-                LastExitCode = app.LastExitCode
-            };
-            _apps[app.Id] = state;
-            logger.LogDebug("Initialized monitoring for {DisplayName} ({AppId}), IsPaused={IsPaused}",
-                app.DisplayName, app.Id, app.IsPaused);
+                return Task.CompletedTask;
+            }
+
+            foreach (var app in apps)
+            {
+                var state = new MonitoredAppState
+                {
+                    Config = app,
+                    Status = app.IsPaused ? AppStatus.Paused : AppStatus.Stopped,
+                    LastStartTime = app.LastStartTime,
+                    LastExitTime = app.LastExitTime,
+                    LastExitCode = app.LastExitCode
+                };
+                _apps[app.Id] = state;
+                _logger.LogDebug("Initialized monitoring for {DisplayName} ({AppId}), IsPaused={IsPaused}",
+                    app.DisplayName, app.Id, app.IsPaused);
+            }
         }
 
         return Task.CompletedTask;
@@ -110,24 +131,48 @@ public sealed class ProcessMonitorService(
     /// <inheritdoc/>
     public Task UpdateAppAsync(ManagedAppConfig app, CancellationToken ct = default)
     {
-        if (_apps.TryGetValue(app.Id, out var state))
+        ct.ThrowIfCancellationRequested();
+
+        CancellationTokenSource? oldPeriodicCts = null;
+        PeriodicRestartSchedule? periodicSchedule = null;
+
+        lock (_lock)
         {
-            state.Config = app;
-            if (state.Status == AppStatus.Running)
+            if (_disposed)
             {
-                SchedulePeriodicRestart(state);
+                return Task.CompletedTask;
             }
-            logger.LogInformation("Updated configuration for {DisplayName} ({AppId})", app.DisplayName, app.Id);
-        }
-        else
-        {
-            var newState = new MonitoredAppState
+
+            if (_apps.TryGetValue(app.Id, out var state))
             {
-                Config = app,
-                Status = app.IsPaused ? AppStatus.Paused : AppStatus.Stopped
-            };
-            _apps[app.Id] = newState;
-            logger.LogInformation("Added new app for monitoring: {DisplayName} ({AppId})", app.DisplayName, app.Id);
+                state.Config = app;
+                if (state.Status == AppStatus.Running)
+                {
+                    periodicSchedule = TryCreatePeriodicScheduleLocked(
+                        state, fullIntervalFromNow: false, out oldPeriodicCts);
+                }
+                else
+                {
+                    oldPeriodicCts = Detach(ref state.ScheduledRestartCts);
+                }
+                _logger.LogInformation("Updated configuration for {DisplayName} ({AppId})", app.DisplayName, app.Id);
+            }
+            else
+            {
+                var newState = new MonitoredAppState
+                {
+                    Config = app,
+                    Status = app.IsPaused ? AppStatus.Paused : AppStatus.Stopped
+                };
+                _apps[app.Id] = newState;
+                _logger.LogInformation("Added new app for monitoring: {DisplayName} ({AppId})", app.DisplayName, app.Id);
+            }
+        }
+
+        CancelAndDispose(oldPeriodicCts);
+        if (periodicSchedule is not null)
+        {
+            StartPeriodicRestartTask(periodicSchedule);
         }
 
         return Task.CompletedTask;
@@ -136,24 +181,46 @@ public sealed class ProcessMonitorService(
     /// <inheritdoc/>
     public async Task RemoveAppAsync(Guid appId, CancellationToken ct = default)
     {
-        if (_apps.TryRemove(appId, out var state))
+        ct.ThrowIfCancellationRequested();
+
+        MonitoredAppState? state;
+        lock (_lock)
         {
-            logger.LogInformation("Removing app from monitoring: {DisplayName} ({AppId})",
-                state.Config.DisplayName, appId);
+            if (!_apps.TryRemove(appId, out state))
+            {
+                return;
+            }
+
             state.IsRemoved = true;
-            await StopInternalAsync(state);
-            state.Dispose();
+            _logger.LogInformation("Removing app from monitoring: {DisplayName} ({AppId})",
+                state.Config.DisplayName, appId);
         }
+
+        await StopInternalAsync(state, setPausedStatus: false, ct);
     }
 
     /// <inheritdoc/>
     public async Task StartAllAsync(CancellationToken ct = default)
     {
-        logger.LogInformation("Starting all non-paused applications");
+        ct.ThrowIfCancellationRequested();
+        _logger.LogInformation("Starting all non-paused applications");
 
-        var tasks = _apps.Values
-            .Where(s => !s.Config.IsPaused && s.Status != AppStatus.Running && s.Status != AppStatus.Starting)
-            .Select(s => StartInternalAsync(s, ct))
+        List<MonitoredAppState> candidates;
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            candidates = _apps.Values
+                .Where(s => !s.IsRemoved && !s.Config.IsPaused &&
+                            s.Status is not (AppStatus.Running or AppStatus.Starting or AppStatus.Paused))
+                .ToList();
+        }
+
+        var tasks = candidates
+            .Select(s => StartInternalAsync(s, resetBackoff: true, expectedStopVersion: null, isAutomatic: false, ct))
             .ToList();
 
         await Task.WhenAll(tasks);
@@ -162,12 +229,18 @@ public sealed class ProcessMonitorService(
     /// <inheritdoc/>
     public async Task StopAllAsync(CancellationToken ct = default)
     {
-        logger.LogInformation("Stopping all running applications");
+        _logger.LogInformation("Stopping all running applications");
 
         // Include apps that are not running: an app waiting out its restart backoff
-        // (Stopped or Error) still has a pending restart that must be cancelled.
-        var tasks = _apps.Values
-            .Select(StopInternalAsync)
+        // (Stopped or Error) or mid-scheduled-restart still has pending work to cancel.
+        List<MonitoredAppState> states;
+        lock (_lock)
+        {
+            states = _apps.Values.ToList();
+        }
+
+        var tasks = states
+            .Select(s => StopInternalAsync(s, setPausedStatus: false, ct))
             .ToList();
 
         await Task.WhenAll(tasks);
@@ -176,22 +249,70 @@ public sealed class ProcessMonitorService(
     /// <inheritdoc/>
     public async Task SetAutoRestartPausedAsync(bool paused, CancellationToken ct = default)
     {
-        _autoRestartPaused = paused;
-        logger.LogInformation("Automatic restarts {State}", paused ? "paused" : "resumed");
+        ct.ThrowIfCancellationRequested();
+
+        var ctsToCancel = new List<CancellationTokenSource>();
+        var periodicToStart = new List<PeriodicRestartSchedule>();
+
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _autoRestartPaused = paused;
+            _logger.LogInformation("Automatic restarts {State}", paused ? "paused" : "resumed");
+
+            if (paused)
+            {
+                foreach (var state in _apps.Values)
+                {
+                    if (Detach(ref state.RestartCts) is { } restartCts)
+                    {
+                        ctsToCancel.Add(restartCts);
+                    }
+
+                    if (Detach(ref state.ScheduledRestartCts) is { } scheduledCts)
+                    {
+                        ctsToCancel.Add(scheduledCts);
+                    }
+                }
+            }
+            else
+            {
+                foreach (var state in _apps.Values)
+                {
+                    if (state.Status == AppStatus.Running && !state.IsRemoved)
+                    {
+                        var schedule = TryCreatePeriodicScheduleLocked(
+                            state, fullIntervalFromNow: false, out var oldCts);
+                        if (oldCts is not null)
+                        {
+                            ctsToCancel.Add(oldCts);
+                        }
+                        if (schedule is not null)
+                        {
+                            periodicToStart.Add(schedule);
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (var cts in ctsToCancel)
+        {
+            CancelAndDispose(cts);
+        }
 
         if (paused)
         {
-            foreach (var state in _apps.Values)
-            {
-                state.RestartCts?.Cancel();
-                state.ScheduledRestartCts?.Cancel();
-            }
             return;
         }
 
-        foreach (var state in _apps.Values.Where(s => s.Status == AppStatus.Running))
+        foreach (var schedule in periodicToStart)
         {
-            SchedulePeriodicRestart(state);
+            StartPeriodicRestartTask(schedule);
         }
 
         await StartAllAsync(ct);
@@ -202,11 +323,11 @@ public sealed class ProcessMonitorService(
     {
         if (!_apps.TryGetValue(appId, out var state))
         {
-            logger.LogWarning("Cannot start unknown app {AppId}", appId);
+            _logger.LogWarning("Cannot start unknown app {AppId}", appId);
             return Task.CompletedTask;
         }
 
-        return StartInternalAsync(state, ct);
+        return StartInternalAsync(state, resetBackoff: true, expectedStopVersion: null, isAutomatic: false, ct);
     }
 
     /// <inheritdoc/>
@@ -214,38 +335,41 @@ public sealed class ProcessMonitorService(
     {
         if (!_apps.TryGetValue(appId, out var state))
         {
-            logger.LogWarning("Cannot stop unknown app {AppId}", appId);
+            _logger.LogWarning("Cannot stop unknown app {AppId}", appId);
             return Task.CompletedTask;
         }
 
-        return StopInternalAsync(state);
+        return StopInternalAsync(state, setPausedStatus: false, ct);
     }
 
     /// <inheritdoc/>
     public async Task PauseAsync(Guid appId, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+
         if (!_apps.TryGetValue(appId, out var state))
         {
-            logger.LogWarning("Cannot pause unknown app {AppId}", appId);
+            _logger.LogWarning("Cannot pause unknown app {AppId}", appId);
             return;
         }
 
-        logger.LogInformation("Pausing monitoring for {DisplayName} ({AppId})", state.Config.DisplayName, appId);
-        state.Config = state.Config with { IsPaused = true };
-
-        // Cancel any pending restart
-        state.RestartCts?.Cancel();
-        state.ScheduledRestartCts?.Cancel();
-
-        // Stop the process if running
-        await StopInternalAsync(state);
-
-        state.Status = AppStatus.Paused;
-        RaiseStatusChanged(state);
-
-        _ = recoveryLog.LogEventAsync(appId, new RecoveryEvent
+        string displayName;
+        lock (_lock)
         {
-            Timestamp = DateTimeOffset.UtcNow,
+            if (_disposed || state.IsRemoved)
+            {
+                return;
+            }
+            displayName = state.Config.DisplayName;
+        }
+
+        _logger.LogInformation("Pausing monitoring for {DisplayName} ({AppId})", displayName, appId);
+
+        await StopInternalAsync(state, setPausedStatus: true, ct);
+
+        _ = _recoveryLog.LogEventAsync(appId, new RecoveryEvent
+        {
+            Timestamp = _backoffPolicy.TimeProvider.GetUtcNow(),
             EventType = RecoveryEventType.Paused
         });
     }
@@ -253,148 +377,236 @@ public sealed class ProcessMonitorService(
     /// <inheritdoc/>
     public Task ResumeAsync(Guid appId, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+
         if (!_apps.TryGetValue(appId, out var state))
         {
-            logger.LogWarning("Cannot resume unknown app {AppId}", appId);
+            _logger.LogWarning("Cannot resume unknown app {AppId}", appId);
             return Task.CompletedTask;
         }
 
-        if (state.Status != AppStatus.Paused)
+        lock (_lock)
         {
-            logger.LogDebug("App {DisplayName} ({AppId}) is not paused, status={Status}",
-                state.Config.DisplayName, appId, state.Status);
-            return Task.CompletedTask;
+            if (_disposed || state.IsRemoved)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (state.Status != AppStatus.Paused && !state.Config.IsPaused)
+            {
+                _logger.LogDebug("App {DisplayName} ({AppId}) is not paused, status={Status}",
+                    state.Config.DisplayName, appId, state.Status);
+                return Task.CompletedTask;
+            }
+
+            _logger.LogInformation("Resuming monitoring for {DisplayName} ({AppId})", state.Config.DisplayName, appId);
+            state.Config = state.Config with { IsPaused = false };
+            state.Status = AppStatus.Stopped;
+            state.AttemptCount = 0; // Reset backoff on manual resume
         }
 
-        logger.LogInformation("Resuming monitoring for {DisplayName} ({AppId})", state.Config.DisplayName, appId);
-        state.Config = state.Config with { IsPaused = false };
-        state.AttemptCount = 0; // Reset backoff on manual resume
-
-        _ = recoveryLog.LogEventAsync(appId, new RecoveryEvent
+        _ = _recoveryLog.LogEventAsync(appId, new RecoveryEvent
         {
-            Timestamp = DateTimeOffset.UtcNow,
+            Timestamp = _backoffPolicy.TimeProvider.GetUtcNow(),
             EventType = RecoveryEventType.Resumed
         });
 
-        return StartInternalAsync(state, ct);
+        return StartInternalAsync(state, resetBackoff: true, expectedStopVersion: null, isAutomatic: false, ct);
     }
 
     /// <inheritdoc/>
     public AppStatus GetStatus(Guid appId)
     {
-        return _apps.TryGetValue(appId, out var state) ? state.Status : AppStatus.Stopped;
-    }
-
-    private Task StartInternalAsync(MonitoredAppState state, CancellationToken ct)
-    {
-        int stopVersion;
         lock (_lock)
         {
-            if (_disposed || state.IsRemoved || state.Status is AppStatus.Running or AppStatus.Starting)
+            return _apps.TryGetValue(appId, out var state) ? state.Status : AppStatus.Stopped;
+        }
+    }
+
+    private async Task StartInternalAsync(
+        MonitoredAppState state,
+        bool resetBackoff,
+        int? expectedStopVersion,
+        bool isAutomatic,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        int stopVersion;
+        int attemptSnapshot;
+        ManagedAppConfig configSnapshot;
+        AppStatusChangedEventArgs startingSnapshot;
+        CancellationTokenSource? oldRestartCts;
+
+        lock (_lock)
+        {
+            if (_disposed || state.IsRemoved ||
+                state.Status is AppStatus.Running or AppStatus.Starting or AppStatus.Paused ||
+                state.Config.IsPaused)
             {
-                return Task.CompletedTask;
+                return;
+            }
+
+            if (isAutomatic && _autoRestartPaused)
+            {
+                return;
+            }
+
+            if (expectedStopVersion.HasValue && state.StopVersion != expectedStopVersion.Value)
+            {
+                return;
+            }
+
+            oldRestartCts = Detach(ref state.RestartCts);
+            if (resetBackoff)
+            {
+                state.AttemptCount = 0;
             }
 
             state.Status = AppStatus.Starting;
             state.LastError = null;
             stopVersion = state.StopVersion;
+            attemptSnapshot = state.AttemptCount;
+            configSnapshot = state.Config;
+            startingSnapshot = SnapshotStatusLocked(state);
         }
 
-        RaiseStatusChanged(state);
+        CancelAndDispose(oldRestartCts);
+        RaiseStatusChanged(startingSnapshot);
 
-        logger.LogInformation("Starting {DisplayName} ({AppId}), attempt {Attempt}",
-            state.Config.DisplayName, state.Config.Id, state.AttemptCount);
+        _logger.LogInformation("Starting {DisplayName} ({AppId}), attempt {Attempt}",
+            configSnapshot.DisplayName, configSnapshot.Id, attemptSnapshot);
 
-        var result = processLauncher.Start(state.Config);
+        // Run process creation on the thread pool so File.Exists, Process.Start, and
+        // ConsoleControlService.EnterProcessCreation never block the WPF UI thread.
+        var result = await Task.Run(() => _processLauncher.Start(configSnapshot), CancellationToken.None);
 
         if (!result.IsSuccess || result.Value is null)
         {
-            logger.LogError("Failed to start {DisplayName} ({AppId}): {Error}",
-                state.Config.DisplayName, state.Config.Id, result.Error);
+            _logger.LogError("Failed to start {DisplayName} ({AppId}): {Error}",
+                configSnapshot.DisplayName, configSnapshot.Id, result.Error);
 
-            if (WasStoppedSince(state, stopVersion))
+            AppStatusChangedEventArgs? errorSnapshot = null;
+            RestartSchedule? restartSchedule = null;
+            CancellationTokenSource? replacedRestartCts = null;
+
+            lock (_lock)
             {
-                // Stopped, paused, or removed while launching: keep that state.
-                return Task.CompletedTask;
+                if (WasStoppedSinceLocked(state, stopVersion) ||
+                    state.Config.IsPaused || state.Status == AppStatus.Paused)
+                {
+                    return;
+                }
+
+                state.Status = AppStatus.Error;
+                state.LastError = result.Error;
+                errorSnapshot = SnapshotStatusLocked(state);
+                restartSchedule = TryCreateRestartScheduleLocked(state, stopVersion, out replacedRestartCts);
             }
 
-            state.Status = AppStatus.Error;
-            state.LastError = result.Error;
-            RaiseStatusChanged(state);
+            CancelAndDispose(replacedRestartCts);
+            RaiseStatusChanged(errorSnapshot);
 
-            // Log failed restart attempt
-            _ = recoveryLog.LogEventAsync(state.Config.Id, new RecoveryEvent
+            _ = _recoveryLog.LogEventAsync(configSnapshot.Id, new RecoveryEvent
             {
-                Timestamp = DateTimeOffset.UtcNow,
+                Timestamp = _backoffPolicy.TimeProvider.GetUtcNow(),
                 EventType = RecoveryEventType.RestartFailed,
-                AttemptNumber = state.AttemptCount,
+                AttemptNumber = attemptSnapshot,
                 Error = result.Error
             });
 
-            // Schedule restart with backoff
-            ScheduleRestart(state);
-            return Task.CompletedTask;
+            if (restartSchedule is not null)
+            {
+                StartRestartTask(restartSchedule);
+            }
+
+            return;
         }
 
         var process = result.Value;
         bool stoppedWhileLaunching;
+        AppStatusChangedEventArgs? statusSnapshot = null;
+        PeriodicRestartSchedule? periodicSchedule = null;
+        CancellationTokenSource? oldPeriodicCts = null;
+
         lock (_lock)
         {
-            stoppedWhileLaunching = WasStoppedSince(state, stopVersion);
+            stoppedWhileLaunching = ct.IsCancellationRequested ||
+                                    WasStoppedSinceLocked(state, stopVersion) ||
+                                    state.Config.IsPaused ||
+                                    state.Status == AppStatus.Paused;
+
             if (!stoppedWhileLaunching)
             {
                 state.Process = process;
                 state.Status = AppStatus.Running;
-                state.LastStartTime = DateTimeOffset.UtcNow;
+                state.LastStartTime = _backoffPolicy.TimeProvider.GetUtcNow();
                 state.LastError = null;
+                statusSnapshot = SnapshotStatusLocked(state);
+                periodicSchedule = TryCreatePeriodicScheduleLocked(
+                    state, fullIntervalFromNow: false, out oldPeriodicCts);
+            }
+            else if (ct.IsCancellationRequested && !WasStoppedSinceLocked(state, stopVersion) &&
+                     state.Status == AppStatus.Starting)
+            {
+                state.Status = AppStatus.Stopped;
+                statusSnapshot = SnapshotStatusLocked(state);
             }
         }
 
         if (stoppedWhileLaunching)
         {
-            // Stop was requested while the process was being created; honor it.
-            logger.LogInformation("{DisplayName} ({AppId}) was stopped while starting; ending the new process",
-                state.Config.DisplayName, state.Config.Id);
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Could not end the new process for {DisplayName}", state.Config.DisplayName);
-            }
+            _logger.LogInformation("{DisplayName} ({AppId}) was stopped while starting; ending the new process",
+                configSnapshot.DisplayName, configSnapshot.Id);
+            TryKillProcessTree(process, configSnapshot.DisplayName);
             process.Dispose();
-            return Task.CompletedTask;
+
+            if (statusSnapshot is not null)
+            {
+                RaiseStatusChanged(statusSnapshot);
+            }
+
+            ct.ThrowIfCancellationRequested();
+            return;
         }
 
-        // Attach the exit handler right away. Restart lifecycle is managed through
-        // state.RestartCts, not the caller's token. Exited is raised only once, so an
-        // exit that happened before this line is handled by the check at the end.
+        CancelAndDispose(oldPeriodicCts);
+
+        // Attach the exit handler right away. Exited is raised only once, so an
+        // exit that happened before this line is handled by the HasExited check below.
         process.Exited += (_, _) => OnProcessExited(state, process);
 
-        RaiseStatusChanged(state);
-
-        // Log recovery event — differentiate initial start from restart
-        var eventType = state.AttemptCount > 0 ? RecoveryEventType.Restarted : RecoveryEventType.Started;
-        _ = recoveryLog.LogEventAsync(state.Config.Id, new RecoveryEvent
+        if (statusSnapshot is not null)
         {
-            Timestamp = DateTimeOffset.UtcNow,
+            RaiseStatusChanged(statusSnapshot);
+        }
+
+        var eventType = attemptSnapshot > 0 ? RecoveryEventType.Restarted : RecoveryEventType.Started;
+        _ = _recoveryLog.LogEventAsync(configSnapshot.Id, new RecoveryEvent
+        {
+            Timestamp = _backoffPolicy.TimeProvider.GetUtcNow(),
             EventType = eventType,
-            AttemptNumber = state.AttemptCount
+            AttemptNumber = attemptSnapshot
         });
 
-        SchedulePeriodicRestart(state);
+        if (periodicSchedule is not null)
+        {
+            StartPeriodicRestartTask(periodicSchedule);
+        }
 
-        if (ReferenceEquals(state.Process, process) && HasExited(process))
+        if (HasExited(process))
         {
             OnProcessExited(state, process);
         }
-
-        return Task.CompletedTask;
     }
 
     private void OnProcessExited(MonitoredAppState state, Process exitedProcess)
     {
+        ManagedAppConfig configSnapshot;
+        DateTimeOffset? lastStartTime;
+        int stopVersion;
+        CancellationTokenSource? oldPeriodicCts;
+
         try
         {
             // Handle each exit once. Stop, pause, removal, and scheduled restarts detach
@@ -408,407 +620,751 @@ public sealed class ProcessMonitorService(
                 }
 
                 state.Process = null;
+                oldPeriodicCts = Detach(ref state.ScheduledRestartCts);
+                stopVersion = state.StopVersion;
+                configSnapshot = state.Config;
+                lastStartTime = state.LastStartTime;
             }
 
-            var exitCode = exitedProcess.ExitCode;
-            var exitTime = DateTimeOffset.UtcNow;
+            CancelAndDispose(oldPeriodicCts);
 
-            logger.LogInformation(
+            int? exitCode;
+            try
+            {
+                exitCode = TryGetExitCode(exitedProcess);
+            }
+            finally
+            {
+                exitedProcess.Dispose();
+            }
+
+            var exitTime = _backoffPolicy.TimeProvider.GetUtcNow();
+            var resetBackoff = lastStartTime.HasValue && _backoffPolicy.ShouldResetAttempts(lastStartTime.Value);
+
+            _logger.LogInformation(
                 "Process exited for {DisplayName} ({AppId}) with code {ExitCode}",
-                state.Config.DisplayName, state.Config.Id, exitCode);
+                configSnapshot.DisplayName, configSnapshot.Id, exitCode);
 
-            state.LastExitTime = exitTime;
-            state.LastExitCode = exitCode;
-            exitedProcess.Dispose();
-            state.ScheduledRestartCts?.Cancel();
+            AppStatusChangedEventArgs? statusSnapshot = null;
+            RestartSchedule? restartSchedule = null;
+            CancellationTokenSource? oldRestartCts = null;
+            var shouldLogCrash = false;
+            var attemptAtCrash = 0;
 
-            // Check if process ran long enough to reset backoff
-            if (state.LastStartTime.HasValue && backoffPolicy.ShouldResetAttempts(state.LastStartTime.Value))
+            lock (_lock)
             {
-                logger.LogDebug("Process {DisplayName} ({AppId}) ran healthy, resetting backoff",
-                    state.Config.DisplayName, state.Config.Id);
-                state.AttemptCount = 0;
+                state.LastExitTime = exitTime;
+                state.LastExitCode = exitCode;
+
+                if (resetBackoff)
+                {
+                    _logger.LogDebug("Process {DisplayName} ({AppId}) ran healthy, resetting backoff",
+                        configSnapshot.DisplayName, configSnapshot.Id);
+                    state.AttemptCount = 0;
+                }
+
+                if (state.IsRemoved)
+                {
+                    return;
+                }
+
+                if (state.Config.IsPaused || state.Status == AppStatus.Paused)
+                {
+                    state.Status = AppStatus.Paused;
+                    statusSnapshot = SnapshotStatusLocked(state);
+                }
+                else if (state.StopVersion != stopVersion)
+                {
+                    // Stopped concurrently while we were reading the exit code.
+                    if (state.Process is null && state.Status != AppStatus.Starting)
+                    {
+                        state.Status = AppStatus.Stopped;
+                        statusSnapshot = SnapshotStatusLocked(state);
+                    }
+                }
+                else
+                {
+                    state.Status = AppStatus.Stopped;
+                    attemptAtCrash = state.AttemptCount;
+                    shouldLogCrash = true;
+                    statusSnapshot = SnapshotStatusLocked(state);
+                    restartSchedule = TryCreateRestartScheduleLocked(state, stopVersion, out oldRestartCts);
+                }
             }
 
-            // If paused, just update status and don't restart
-            if (state.Config.IsPaused || state.Status == AppStatus.Paused)
+            CancelAndDispose(oldRestartCts);
+
+            if (statusSnapshot is not null)
             {
-                state.Status = AppStatus.Paused;
-                RaiseStatusChanged(state);
-                return;
+                RaiseStatusChanged(statusSnapshot);
             }
 
-            state.Status = AppStatus.Stopped;
-            RaiseStatusChanged(state);
-
-            // Log crash event
-            var uptime = state.LastStartTime.HasValue
-                ? exitTime - state.LastStartTime.Value
-                : (TimeSpan?)null;
-
-            _ = recoveryLog.LogEventAsync(state.Config.Id, new RecoveryEvent
+            if (shouldLogCrash)
             {
-                Timestamp = exitTime,
-                EventType = RecoveryEventType.Crashed,
-                ExitCode = exitCode,
-                Uptime = uptime,
-                AttemptNumber = state.AttemptCount
-            });
+                var uptime = lastStartTime.HasValue
+                    ? exitTime - lastStartTime.Value
+                    : (TimeSpan?)null;
 
-            // Schedule restart
-            ScheduleRestart(state);
+                _ = _recoveryLog.LogEventAsync(configSnapshot.Id, new RecoveryEvent
+                {
+                    Timestamp = exitTime,
+                    EventType = RecoveryEventType.Crashed,
+                    ExitCode = exitCode,
+                    Uptime = uptime,
+                    AttemptNumber = attemptAtCrash,
+                    RestartDelay = restartSchedule?.Delay
+                });
+            }
+
+            if (restartSchedule is not null)
+            {
+                StartRestartTask(restartSchedule);
+            }
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Error handling process exit for {DisplayName} ({AppId})",
-                state.Config.DisplayName, state.Config.Id);
+            _logger.LogError(ex, "Error handling process exit for {AppId}", state.Config.Id);
         }
     }
 
-    private void ScheduleRestart(MonitoredAppState state)
+    private RestartSchedule? TryCreateRestartScheduleLocked(
+        MonitoredAppState state,
+        int stopVersion,
+        out CancellationTokenSource? previousCts)
     {
-        // Don't restart if paused
-        if (_disposed || _autoRestartPaused || state.IsRemoved || state.Config.IsPaused ||
-            state.Status == AppStatus.Paused)
+        previousCts = Detach(ref state.RestartCts);
+
+        if (_disposed || _autoRestartPaused || state.IsRemoved ||
+            state.Config.IsPaused || state.Status == AppStatus.Paused ||
+            state.StopVersion != stopVersion)
         {
-            return;
+            return null;
         }
 
-        // Cancel any existing restart task
-        state.RestartCts?.Cancel();
-        state.RestartCts?.Dispose();
-        var cts = new CancellationTokenSource();
-        var token = cts.Token;
-        state.RestartCts = cts;
-
-        // Use the app's configured restart delay as the base. Clamp values from a
-        // hand-edited config: 0 would restart a crashing app in a tight loop, and
-        // Task.Delay rejects delays longer than about 49 days.
         var restartDelaySeconds = Math.Clamp(state.Config.RestartDelaySeconds,
             ManagedAppConfig.MinRestartDelaySeconds, ManagedAppConfig.MaxRestartDelaySeconds);
         var customInitialDelay = TimeSpan.FromSeconds(restartDelaySeconds);
-        var delay = backoffPolicy.GetNextDelay(state.AttemptCount, addJitter: true, customInitialDelay);
+        var delay = _backoffPolicy.GetNextDelay(state.AttemptCount, addJitter: true, customInitialDelay);
         state.AttemptCount++;
 
-        logger.LogInformation(
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        state.RestartCts = cts;
+
+        _logger.LogInformation(
             "Scheduling restart for {DisplayName} ({AppId}) in {Delay:F1}s (attempt {Attempt})",
             state.Config.DisplayName, state.Config.Id, delay.TotalSeconds, state.AttemptCount);
 
-        // Use the captured token, not state.RestartCts: stop/pause may replace or
-        // dispose that source while this task is waiting.
-        state.RestartTask = Task.Run(async () =>
+        return new RestartSchedule(state, delay, stopVersion, cts.Token, state.Config.DisplayName, state.Config.Id);
+    }
+
+    private void StartRestartTask(RestartSchedule schedule)
+    {
+        _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(delay, token);
+                await Task.Delay(schedule.Delay, schedule.Token);
 
-                if (!token.IsCancellationRequested && !_autoRestartPaused && !state.IsRemoved)
+                if (!schedule.Token.IsCancellationRequested)
                 {
-                    await StartInternalAsync(state, CancellationToken.None);
+                    await StartInternalAsync(
+                        schedule.State,
+                        resetBackoff: false,
+                        expectedStopVersion: schedule.StopVersion,
+                        isAutomatic: true,
+                        CancellationToken.None);
                 }
             }
             catch (OperationCanceledException)
             {
-                logger.LogDebug("Restart cancelled for {DisplayName} ({AppId})",
-                    state.Config.DisplayName, state.Config.Id);
+                _logger.LogDebug("Restart cancelled for {DisplayName} ({AppId})",
+                    schedule.DisplayName, schedule.AppId);
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Error during scheduled restart for {DisplayName} ({AppId})",
-                    state.Config.DisplayName, state.Config.Id);
+                _logger.LogError(ex, "Error during scheduled restart for {DisplayName} ({AppId})",
+                    schedule.DisplayName, schedule.AppId);
             }
-        }, token);
+        }, schedule.Token);
     }
 
-    private Task StopInternalAsync(MonitoredAppState state)
+    private async Task StopInternalAsync(MonitoredAppState state, bool setPausedStatus, CancellationToken ct)
     {
-        // Detach the process before terminating it. This makes the Exited callback a
-        // no-op instead of an automatic restart request, and tells a scheduled
-        // restart already in progress not to start the app again.
+        // Detach the process and all pending/in-flight restart tokens before terminating.
         Process? process;
+        ManagedAppConfig configSnapshot;
+        CancellationTokenSource? oldRestartCts;
+        CancellationTokenSource? oldPeriodicCts;
+        CancellationTokenSource? activeScheduledCts;
+        Task? activeScheduledTask;
+        AppStatusChangedEventArgs? immediateSnapshot = null;
+
         lock (_lock)
         {
             state.StopVersion++;
+            configSnapshot = state.Config;
+
+            if (setPausedStatus)
+            {
+                state.Config = state.Config with { IsPaused = true };
+                state.Status = AppStatus.Paused;
+            }
+
             process = state.Process;
             state.Process = null;
+
+            oldRestartCts = Detach(ref state.RestartCts);
+            oldPeriodicCts = Detach(ref state.ScheduledRestartCts);
+            activeScheduledCts = Detach(ref state.ActiveScheduledRestartCts);
+            activeScheduledTask = state.ActiveScheduledRestartTask;
+
+            if (process is null)
+            {
+                if (!setPausedStatus && state.Status != AppStatus.Paused)
+                {
+                    state.Status = AppStatus.Stopped;
+                }
+                immediateSnapshot = SnapshotStatusLocked(state);
+            }
         }
 
-        // Cancel pending restart
-        state.RestartCts?.Cancel();
-        state.RestartCts?.Dispose();
-        state.RestartCts = null;
-        state.ScheduledRestartCts?.Cancel();
-        state.ScheduledRestartCts?.Dispose();
-        state.ScheduledRestartCts = null;
+        CancelAndDispose(oldRestartCts);
+        CancelAndDispose(oldPeriodicCts);
+        CancelAndDispose(activeScheduledCts);
+
+        // Wait for any in-flight scheduled restart to finish terminating its process
+        // so Stop/Pause/Remove/Shutdown never leave an orphaned process behind.
+        if (activeScheduledTask is not null)
+        {
+            try
+            {
+                await activeScheduledTask.WaitAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "In-flight scheduled restart ended with error during stop for {DisplayName}",
+                    configSnapshot.DisplayName);
+            }
+        }
 
         if (process is null)
         {
-            if (state.Status != AppStatus.Paused)
+            if (immediateSnapshot is not null)
             {
-                state.Status = AppStatus.Stopped;
-                RaiseStatusChanged(state);
+                RaiseStatusChanged(immediateSnapshot);
             }
-            return Task.CompletedTask;
+            return;
         }
 
-        if (HasExited(process))
+        var killed = false;
+        using (process)
         {
-            process.Dispose();
-            if (state.Status != AppStatus.Paused)
+            if (!HasExited(process))
             {
-                state.Status = AppStatus.Stopped;
-                RaiseStatusChanged(state);
+                try
+                {
+                    _logger.LogInformation("Stopping process for {DisplayName} ({AppId}) with PID {ProcessId}",
+                        configSnapshot.DisplayName, configSnapshot.Id, process.Id);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Process exited before PID was queried.
+                }
+
+                killed = TryKillProcessTree(process, configSnapshot.DisplayName);
+
+                if (!HasExited(process))
+                {
+                    try
+                    {
+                        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        waitCts.CancelAfter(KillWaitTimeout);
+                        await process.WaitForExitAsync(waitCts.Token);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Wait after kill ended for {DisplayName}", configSnapshot.DisplayName);
+                    }
+                }
             }
-            return Task.CompletedTask;
         }
 
-        try
+        var exitTime = _backoffPolicy.TimeProvider.GetUtcNow();
+        AppStatusChangedEventArgs finalSnapshot;
+        lock (_lock)
         {
-            logger.LogInformation("Stopping process for {DisplayName} ({AppId}) with PID {ProcessId}",
-                state.Config.DisplayName, state.Config.Id, process.Id);
-
-            process.Kill(entireProcessTree: true);
-            process.Dispose();
-            state.LastExitTime = DateTimeOffset.UtcNow;
-
-            _ = recoveryLog.LogEventAsync(state.Config.Id, new RecoveryEvent
+            if (killed)
             {
-                Timestamp = DateTimeOffset.UtcNow,
+                state.LastExitTime = exitTime;
+            }
+
+            if (setPausedStatus)
+            {
+                state.Status = AppStatus.Paused;
+            }
+            else if (state.Status != AppStatus.Paused && state.Process is null && state.Status != AppStatus.Starting)
+            {
+                state.Status = AppStatus.Stopped;
+            }
+
+            finalSnapshot = SnapshotStatusLocked(state);
+        }
+
+        if (killed)
+        {
+            _ = _recoveryLog.LogEventAsync(configSnapshot.Id, new RecoveryEvent
+            {
+                Timestamp = exitTime,
                 EventType = RecoveryEventType.Stopped
             });
-
-            if (state.Status != AppStatus.Paused)
-            {
-                state.Status = AppStatus.Stopped;
-                RaiseStatusChanged(state);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Error stopping process for {DisplayName} ({AppId})",
-                state.Config.DisplayName, state.Config.Id);
         }
 
-        return Task.CompletedTask;
+        RaiseStatusChanged(finalSnapshot);
     }
 
-    private void SchedulePeriodicRestart(MonitoredAppState state, bool fullIntervalFromNow = false)
+    private PeriodicRestartSchedule? TryCreatePeriodicScheduleLocked(
+        MonitoredAppState state,
+        bool fullIntervalFromNow,
+        out CancellationTokenSource? previousCts)
     {
-        state.ScheduledRestartCts?.Cancel();
-        state.ScheduledRestartCts?.Dispose();
-        state.ScheduledRestartCts = null;
+        previousCts = Detach(ref state.ScheduledRestartCts);
 
         if (_disposed || _autoRestartPaused || state.IsRemoved || state.Config.IsPaused ||
             !state.Config.ScheduledRestartEnabled || state.Status != AppStatus.Running)
         {
-            return;
+            return null;
         }
 
         var interval = TimeSpan.FromHours(Math.Clamp(state.Config.ScheduledRestartIntervalHours,
             ManagedAppConfig.MinScheduledRestartIntervalHours, ManagedAppConfig.MaxScheduledRestartIntervalHours));
 
         // Measure from the most recent start, so editing the app or resuming automatic
-        // restarts does not push the restart back. An overdue restart waits briefly.
+        // restarts does not push the restart back. Clamp to [minimum, interval] so both
+        // overdue restarts and backward system-clock jumps stay safely bounded.
         var delay = interval;
         if (!fullIntervalFromNow && state.LastStartTime is { } lastStart)
         {
-            delay = lastStart + interval - DateTimeOffset.UtcNow;
-            if (delay < MinimumScheduledRestartDelay)
+            delay = lastStart + interval - _backoffPolicy.TimeProvider.GetUtcNow();
+            if (delay < _minimumScheduledRestartDelay)
             {
-                delay = MinimumScheduledRestartDelay;
+                delay = _minimumScheduledRestartDelay;
+            }
+            else if (delay > interval)
+            {
+                delay = interval;
             }
         }
 
-        var cts = new CancellationTokenSource();
-        var token = cts.Token;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
         state.ScheduledRestartCts = cts;
-        logger.LogInformation("Scheduled periodic restart for {DisplayName} ({AppId}) in {Delay}",
+
+        _logger.LogInformation("Scheduled periodic restart for {DisplayName} ({AppId}) in {Delay}",
             state.Config.DisplayName, state.Config.Id, delay);
 
-        state.ScheduledRestartTask = Task.Run(async () =>
+        return new PeriodicRestartSchedule(state, delay, cts.Token, state.Config.DisplayName, state.Config.Id);
+    }
+
+    private void StartPeriodicRestartTask(PeriodicRestartSchedule schedule)
+    {
+        _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(delay, token);
-                if (!token.IsCancellationRequested && !_autoRestartPaused && !state.IsRemoved)
+                await Task.Delay(schedule.Delay, schedule.Token);
+                if (!schedule.Token.IsCancellationRequested)
                 {
-                    // Once a due restart begins, finish the stop/start transition as
-                    // one operation. The pause flag is checked again before restart.
-                    await PerformScheduledRestartAsync(state, CancellationToken.None);
+                    await PerformScheduledRestartAsync(schedule.State, schedule.Token);
                 }
             }
             catch (OperationCanceledException)
             {
-                logger.LogDebug("Periodic restart cancelled for {DisplayName} ({AppId})",
-                    state.Config.DisplayName, state.Config.Id);
+                _logger.LogDebug("Periodic restart cancelled for {DisplayName} ({AppId})",
+                    schedule.DisplayName, schedule.AppId);
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Periodic restart failed for {DisplayName} ({AppId})",
-                    state.Config.DisplayName, state.Config.Id);
-                ScheduleRestart(state);
+                _logger.LogError(ex, "Periodic restart failed for {DisplayName} ({AppId})",
+                    schedule.DisplayName, schedule.AppId);
+
+                RestartSchedule? fallbackRestart = null;
+                CancellationTokenSource? oldRestartCts = null;
+                lock (_lock)
+                {
+                    if (schedule.State.Status is AppStatus.Stopped or AppStatus.Error &&
+                        schedule.State.Process is null)
+                    {
+                        fallbackRestart = TryCreateRestartScheduleLocked(
+                            schedule.State, schedule.State.StopVersion, out oldRestartCts);
+                    }
+                }
+
+                CancelAndDispose(oldRestartCts);
+                if (fallbackRestart is not null)
+                {
+                    StartRestartTask(fallbackRestart);
+                }
             }
-        }, token);
+        }, schedule.Token);
     }
 
-    private async Task PerformScheduledRestartAsync(MonitoredAppState state, CancellationToken ct)
+    private async Task PerformScheduledRestartAsync(MonitoredAppState state, CancellationToken scheduledTimerToken)
     {
         Process process;
         int stopVersion;
+        ManagedAppConfig configSnapshot;
+        CancellationTokenSource opCts;
+        CancellationToken opToken;
+        CancellationTokenSource? oldActiveCts;
+        AppStatusChangedEventArgs stoppedSnapshot;
+        var completionTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
         lock (_lock)
         {
             var current = state.Process;
-            if (current is null || HasExited(current) || _autoRestartPaused ||
-                state.Config.IsPaused || state.IsRemoved)
+            if (_disposed || _autoRestartPaused || state.IsRemoved || state.Config.IsPaused ||
+                state.Status != AppStatus.Running || scheduledTimerToken.IsCancellationRequested ||
+                current is null || HasExited(current))
             {
                 return;
             }
 
-            // Make the old process stale before requesting exit. Its exit callback can
-            // no longer race the explicit restart below.
+            // Detach the process before requesting exit so Exited cannot race this
+            // restart, while still tracking StoppingProcess and ActiveScheduledRestartTask
+            // so Stop/Remove/Dispose can cancel and kill it cleanly.
             process = current;
             state.Process = null;
+            state.StoppingProcess = process;
             state.Status = AppStatus.Stopped;
             stopVersion = state.StopVersion;
+            configSnapshot = state.Config;
+
+            opCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+            opToken = opCts.Token;
+            oldActiveCts = Detach(ref state.ActiveScheduledRestartCts);
+            state.ActiveScheduledRestartCts = opCts;
+            state.ActiveScheduledRestartTask = completionTcs.Task;
+
+            stoppedSnapshot = SnapshotStatusLocked(state);
         }
 
-        logger.LogInformation("Performing scheduled restart for {DisplayName} ({AppId}) using {Method}",
-            state.Config.DisplayName, state.Config.Id, state.Config.ScheduledRestartMethod);
-
-        _ = recoveryLog.LogEventAsync(state.Config.Id, new RecoveryEvent
-        {
-            Timestamp = DateTimeOffset.UtcNow,
-            EventType = RecoveryEventType.ScheduledRestart
-        });
-
-        RaiseStatusChanged(state);
+        CancelAndDispose(oldActiveCts);
 
         try
         {
-            if (state.Config.ScheduledRestartMethod == ScheduledRestartMethod.CtrlCThenY)
+            _logger.LogInformation("Performing scheduled restart for {DisplayName} ({AppId}) using {Method}",
+                configSnapshot.DisplayName, configSnapshot.Id, configSnapshot.ScheduledRestartMethod);
+
+            _ = _recoveryLog.LogEventAsync(configSnapshot.Id, new RecoveryEvent
             {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(GracefulStopTimeout);
-                try
+                Timestamp = _backoffPolicy.TimeProvider.GetUtcNow(),
+                EventType = RecoveryEventType.ScheduledRestart
+            });
+
+            RaiseStatusChanged(stoppedSnapshot);
+
+            try
+            {
+                if (configSnapshot.ScheduledRestartMethod == ScheduledRestartMethod.CtrlCThenY &&
+                    !opToken.IsCancellationRequested)
                 {
-                    if (await ConsoleControlService.SendCtrlCThenYAsync(process, logger, timeout.Token))
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(opToken);
+                    timeout.CancelAfter(_gracefulStopTimeout);
+                    try
                     {
-                        await process.WaitForExitAsync(timeout.Token);
+                        if (await _ctrlCSender(process, _logger, timeout.Token))
+                        {
+                            await process.WaitForExitAsync(timeout.Token);
+                        }
+                        else if (!HasExited(process))
+                        {
+                            _logger.LogWarning("Ctrl+C/Y could not be delivered to {DisplayName}; force-killing it",
+                                configSnapshot.DisplayName);
+                        }
+                    }
+                    catch (OperationCanceledException) when (!opToken.IsCancellationRequested)
+                    {
+                        _logger.LogWarning("Ctrl+C/Y shutdown timed out for {DisplayName}; force-killing it",
+                            configSnapshot.DisplayName);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _logger.LogInformation("Ctrl+C/Y shutdown interrupted by stop/shutdown for {DisplayName}; force-killing it",
+                            configSnapshot.DisplayName);
+                    }
+                }
+                else if (configSnapshot.ScheduledRestartMethod == ScheduledRestartMethod.GracefulCommand &&
+                         !opToken.IsCancellationRequested)
+                {
+                    if (string.IsNullOrWhiteSpace(configSnapshot.GracefulShutdownCommand))
+                    {
+                        _logger.LogWarning(
+                            "GracefulCommand scheduled restart configured without a command for {DisplayName}; force-killing it",
+                            configSnapshot.DisplayName);
                     }
                     else
                     {
-                        logger.LogWarning("Ctrl+C/Y could not be delivered to {DisplayName}; force-killing it",
-                            state.Config.DisplayName);
+                        await RunGracefulShutdownCommandAsync(state, process, configSnapshot, opToken);
                     }
                 }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+
+                if (!HasExited(process))
                 {
-                    logger.LogWarning("Ctrl+C/Y shutdown timed out for {DisplayName}; force-killing it",
-                        state.Config.DisplayName);
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (InvalidOperationException) when (HasExited(process))
+                    {
+                        // Process exited between HasExited and Kill.
+                    }
+
+                    if (!HasExited(process))
+                    {
+                        using var killWaitCts = new CancellationTokenSource(KillWaitTimeout);
+                        try
+                        {
+                            await process.WaitForExitAsync(killWaitCts.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            _logger.LogWarning("Timed out waiting for force-killed {DisplayName} to exit",
+                                configSnapshot.DisplayName);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Could not stop {DisplayName} for its scheduled restart",
+                    configSnapshot.DisplayName);
+
+                if (!HasExited(process))
+                {
+                    var restored = false;
+                    AppStatusChangedEventArgs? restoredSnapshot = null;
+                    PeriodicRestartSchedule? restoredSchedule = null;
+                    CancellationTokenSource? oldPeriodicCts = null;
+
+                    lock (_lock)
+                    {
+                        if (ReferenceEquals(state.StoppingProcess, process))
+                        {
+                            state.StoppingProcess = null;
+                        }
+
+                        if (state.Process is null && !state.IsRemoved && !_disposed)
+                        {
+                            state.Process = process;
+                            state.Status = AppStatus.Running;
+                            restored = true;
+                            restoredSnapshot = SnapshotStatusLocked(state);
+                            restoredSchedule = TryCreatePeriodicScheduleLocked(
+                                state, fullIntervalFromNow: true, out oldPeriodicCts);
+                        }
+                    }
+
+                    CancelAndDispose(oldPeriodicCts);
+
+                    if (restored)
+                    {
+                        if (restoredSnapshot is not null)
+                        {
+                            RaiseStatusChanged(restoredSnapshot);
+                        }
+                        if (restoredSchedule is not null)
+                        {
+                            StartPeriodicRestartTask(restoredSchedule);
+                        }
+                        if (HasExited(process))
+                        {
+                            OnProcessExited(state, process);
+                        }
+                    }
+                    else
+                    {
+                        TryKillProcessTree(process, configSnapshot.DisplayName);
+                        process.Dispose();
+                    }
+
+                    return;
                 }
             }
 
-            if (state.Config.ScheduledRestartMethod == ScheduledRestartMethod.GracefulCommand &&
-                !string.IsNullOrWhiteSpace(state.Config.GracefulShutdownCommand))
+            var exitCode = TryGetExitCode(process);
+            var exitTime = _backoffPolicy.TimeProvider.GetUtcNow();
+            process.Dispose();
+
+            bool shouldRestart;
+            lock (_lock)
             {
-                Process? command = null;
-                try
+                if (ReferenceEquals(state.StoppingProcess, process))
                 {
-                    var commandStartInfo = new ProcessStartInfo
-                    {
-                        FileName = SystemPaths.Cmd,
-                        // Pass the command verbatim inside one pair of quotes, which /s
-                        // strips. ArgumentList would escape embedded quotes as \", which
-                        // cmd does not understand.
-                        Arguments = $"/d /s /c \"{state.Config.GracefulShutdownCommand}\"",
-                        WorkingDirectory = state.Config.WorkingDirectory,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
+                    state.StoppingProcess = null;
+                }
 
-                    using (ConsoleControlService.EnterProcessCreation())
-                    {
-                        command = Process.Start(commandStartInfo);
-                    }
+                state.LastExitTime = exitTime;
+                state.LastExitCode = exitCode;
 
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    timeout.CancelAfter(GracefulStopTimeout);
-                    if (command is not null)
-                    {
-                        await command.WaitForExitAsync(timeout.Token);
-                    }
-                    await process.WaitForExitAsync(timeout.Token);
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                shouldRestart = !_disposed && !_autoRestartPaused && !state.IsRemoved &&
+                                !state.Config.IsPaused && state.Status != AppStatus.Paused &&
+                                state.StopVersion == stopVersion;
+            }
+
+            if (shouldRestart)
+            {
+                await StartInternalAsync(
+                    state,
+                    resetBackoff: true,
+                    expectedStopVersion: stopVersion,
+                    isAutomatic: true,
+                    CancellationToken.None);
+            }
+        }
+        finally
+        {
+            CancellationTokenSource? ctsToDispose = null;
+            lock (_lock)
+            {
+                if (ReferenceEquals(state.StoppingProcess, process))
                 {
-                    logger.LogWarning("Graceful shutdown timed out for {DisplayName}; force-killing it",
-                        state.Config.DisplayName);
-                    if (command is { HasExited: false })
-                    {
-                        command.Kill(entireProcessTree: true);
-                    }
+                    state.StoppingProcess = null;
                 }
-                catch (Exception ex)
+
+                if (ReferenceEquals(state.ActiveScheduledRestartCts, opCts))
                 {
-                    logger.LogWarning(ex, "Graceful shutdown command failed for {DisplayName}; force-killing it",
-                        state.Config.DisplayName);
+                    ctsToDispose = Detach(ref state.ActiveScheduledRestartCts);
                 }
-                finally
+
+                if (ReferenceEquals(state.ActiveScheduledRestartTask, completionTcs.Task))
                 {
-                    command?.Dispose();
+                    state.ActiveScheduledRestartTask = null;
                 }
             }
 
-            if (!process.HasExited)
+            CancelAndDispose(ctsToDispose);
+            completionTcs.TrySetResult();
+        }
+    }
+
+    private async Task RunGracefulShutdownCommandAsync(
+        MonitoredAppState state,
+        Process targetProcess,
+        ManagedAppConfig configSnapshot,
+        CancellationToken opToken)
+    {
+        Process? command = null;
+        try
+        {
+            var commandStartInfo = new ProcessStartInfo
             {
-                process.Kill(entireProcessTree: true);
-                await process.WaitForExitAsync(ct);
+                FileName = Infrastructure.SystemPaths.Cmd,
+                // Pass the command verbatim inside one pair of quotes, which /s
+                // strips. ArgumentList would escape embedded quotes as \", which
+                // cmd does not understand. /d suppresses HKCU AutoRun commands.
+                Arguments = $"/d /s /c \"{configSnapshot.GracefulShutdownCommand}\"",
+                WorkingDirectory = ProcessLauncher.ResolveWorkingDirectory(configSnapshot),
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+
+            using (ConsoleControlService.EnterProcessCreation())
+            {
+                command = Process.Start(commandStartInfo);
+            }
+
+            if (command is not null)
+            {
+                lock (_lock)
+                {
+                    state.GracefulCommandProcess = command;
+                }
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(opToken);
+            timeout.CancelAfter(_gracefulStopTimeout);
+
+            if (command is not null)
+            {
+                await command.WaitForExitAsync(timeout.Token);
+            }
+
+            await targetProcess.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException) when (!opToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Graceful shutdown timed out for {DisplayName}; force-killing it",
+                configSnapshot.DisplayName);
+            if (command is not null)
+            {
+                TryKillProcessTree(command, $"{configSnapshot.DisplayName} graceful shutdown command");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogInformation("Graceful shutdown interrupted by stop/shutdown for {DisplayName}; force-killing it",
+                configSnapshot.DisplayName);
+            if (command is not null)
+            {
+                TryKillProcessTree(command, $"{configSnapshot.DisplayName} graceful shutdown command");
             }
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Could not stop {DisplayName} for its scheduled restart",
-                state.Config.DisplayName);
-
-            if (!process.HasExited)
+            _logger.LogWarning(ex, "Graceful shutdown command failed for {DisplayName}; force-killing it",
+                configSnapshot.DisplayName);
+            if (command is not null)
             {
-                var restored = false;
-                lock (_lock)
-                {
-                    // Track it again even if a stop was requested meanwhile: it is
-                    // still running, and the user must be able to see and stop it.
-                    if (state.Process is null && !state.IsRemoved)
-                    {
-                        state.Process = process;
-                        state.Status = AppStatus.Running;
-                        restored = true;
-                    }
-                }
-
-                if (restored)
-                {
-                    RaiseStatusChanged(state);
-                    SchedulePeriodicRestart(state, fullIntervalFromNow: true);
-                }
-                return;
+                TryKillProcessTree(command, $"{configSnapshot.DisplayName} graceful shutdown command");
             }
         }
-
-        state.LastExitTime = DateTimeOffset.UtcNow;
-        state.LastExitCode = process.ExitCode;
-        process.Dispose();
-
-        // Do not start it again if it was stopped, paused, or removed meanwhile.
-        if (!_autoRestartPaused && !state.IsRemoved && !state.Config.IsPaused &&
-            state.StopVersion == stopVersion)
+        finally
         {
-            state.AttemptCount = 0;
-            await StartInternalAsync(state, ct);
+            if (command is not null)
+            {
+                lock (_lock)
+                {
+                    if (ReferenceEquals(state.GracefulCommandProcess, command))
+                    {
+                        state.GracefulCommandProcess = null;
+                    }
+                }
+                command.Dispose();
+            }
         }
     }
 
-    private bool WasStoppedSince(MonitoredAppState state, int stopVersion) =>
+    private bool WasStoppedSinceLocked(MonitoredAppState state, int stopVersion) =>
         _disposed || state.IsRemoved || state.StopVersion != stopVersion;
+
+    private bool TryKillProcessTree(Process process, string displayName)
+    {
+        try
+        {
+            if (!HasExited(process))
+            {
+                process.Kill(entireProcessTree: true);
+                return true;
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Process already exited.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not terminate process tree for {DisplayName}", displayName);
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// HasExited that treats an already-disposed process (handled elsewhere) as exited.
@@ -825,29 +1381,147 @@ public sealed class ProcessMonitorService(
         }
     }
 
-    private void RaiseStatusChanged(MonitoredAppState state)
+    private static int? TryGetExitCode(Process process)
     {
-        StatusChanged?.Invoke(this, AppStatusChangedEventArgs.FromStatus(
+        try
+        {
+            return process.HasExited ? process.ExitCode : null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static CancellationTokenSource? Detach(ref CancellationTokenSource? field)
+    {
+        var cts = field;
+        field = null;
+        return cts;
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed elsewhere.
+        }
+
+        cts.Dispose();
+    }
+
+    private static AppStatusChangedEventArgs SnapshotStatusLocked(MonitoredAppState state) =>
+        AppStatusChangedEventArgs.FromStatus(
             state.Config.Id,
             state.Status,
             state.LastStartTime,
             state.LastExitTime,
             state.LastExitCode,
-            state.LastError));
+            state.LastError);
+
+    private void RaiseStatusChanged(AppStatusChangedEventArgs args)
+    {
+        StatusChanged?.Invoke(this, args);
     }
 
     public void Dispose()
     {
-        if (_disposed)
-            return;
+        var ctsToCancel = new List<CancellationTokenSource>();
+        var processesToKill = new List<(Process Process, string Name)>();
 
-        _disposed = true;
-
-        foreach (var state in _apps.Values)
+        lock (_lock)
         {
-            state.Dispose();
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+
+            foreach (var state in _apps.Values)
+            {
+                state.IsRemoved = true;
+                state.StopVersion++;
+
+                if (Detach(ref state.RestartCts) is { } restartCts)
+                {
+                    ctsToCancel.Add(restartCts);
+                }
+
+                if (Detach(ref state.ScheduledRestartCts) is { } scheduledCts)
+                {
+                    ctsToCancel.Add(scheduledCts);
+                }
+
+                if (Detach(ref state.ActiveScheduledRestartCts) is { } activeCts)
+                {
+                    ctsToCancel.Add(activeCts);
+                }
+
+                if (state.Process is { } running)
+                {
+                    state.Process = null;
+                    processesToKill.Add((running, state.Config.DisplayName));
+                }
+
+                if (state.StoppingProcess is { } stopping)
+                {
+                    state.StoppingProcess = null;
+                    processesToKill.Add((stopping, state.Config.DisplayName));
+                }
+
+                if (state.GracefulCommandProcess is { } graceful)
+                {
+                    state.GracefulCommandProcess = null;
+                    processesToKill.Add((graceful, $"{state.Config.DisplayName} graceful shutdown command"));
+                }
+            }
+
+            _apps.Clear();
         }
 
-        _apps.Clear();
+        CancelAndDispose(_disposeCts);
+
+        foreach (var cts in ctsToCancel)
+        {
+            CancelAndDispose(cts);
+        }
+
+        foreach (var (process, name) in processesToKill)
+        {
+            TryKillProcessTree(process, name);
+            try
+            {
+                process.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed by concurrent completion.
+            }
+        }
     }
+
+    private sealed record RestartSchedule(
+        MonitoredAppState State,
+        TimeSpan Delay,
+        int StopVersion,
+        CancellationToken Token,
+        string DisplayName,
+        Guid AppId);
+
+    private sealed record PeriodicRestartSchedule(
+        MonitoredAppState State,
+        TimeSpan Delay,
+        CancellationToken Token,
+        string DisplayName,
+        Guid AppId);
 }

@@ -19,6 +19,5 @@ public partial class AddEditDialog : Window
     private void OnCloseRequested(object? sender, bool dialogResult)
     {
         DialogResult = dialogResult;
-        Close();
     }
 }

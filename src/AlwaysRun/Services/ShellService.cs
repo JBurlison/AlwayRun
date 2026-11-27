@@ -24,7 +24,10 @@ public sealed class ShellService(ILogger<ShellService> logger) : IShellService
             {
                 // Open Explorer and select the file
                 logger.LogDebug("Opening file location: {FilePath}", filePath);
-                Process.Start(SystemPaths.Explorer, $"/select,\"{filePath}\"")?.Dispose();
+                using (ConsoleControlService.EnterProcessCreation())
+                {
+                    Process.Start(SystemPaths.Explorer, $"/select,\"{filePath}\"")?.Dispose();
+                }
                 return Result.Success();
             }
 
@@ -33,7 +36,10 @@ public sealed class ShellService(ILogger<ShellService> logger) : IShellService
             if (!string.IsNullOrEmpty(directory) && Directory.Exists(directory))
             {
                 logger.LogDebug("File not found, opening directory: {Directory}", directory);
-                Process.Start(SystemPaths.Explorer, $"\"{directory}\"")?.Dispose();
+                using (ConsoleControlService.EnterProcessCreation())
+                {
+                    Process.Start(SystemPaths.Explorer, $"\"{directory}\"")?.Dispose();
+                }
                 return Result.Success();
             }
 

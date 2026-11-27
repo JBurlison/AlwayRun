@@ -1,6 +1,6 @@
 using System.Diagnostics;
-using System.IO;
 using System.Security.Principal;
+using System.Windows;
 using AlwaysRun.Infrastructure;
 using AlwaysRun.Services;
 using AlwaysRun.ViewModels;
@@ -22,7 +22,10 @@ public partial class App : WpfApplication
 {
     private const string MutexName = "AlwaysRun_SingleInstance_Mutex";
     private const string ShowWindowEventName = "AlwaysRun_ShowWindow_Event";
+    private const int MaxDispatcherExceptionsInWindow = 10;
+    private static readonly TimeSpan DispatcherExceptionWindow = TimeSpan.FromSeconds(5);
 
+    private readonly Queue<DateTimeOffset> _recentDispatcherExceptions = new();
     private Mutex? _instanceMutex;
     private bool _ownsInstanceMutex;
     private EventWaitHandle? _showWindowEvent;
@@ -38,7 +41,16 @@ public partial class App : WpfApplication
         // Ensure running as administrator — re-launch elevated if not
         if (!IsRunningAsAdministrator())
         {
-            RelaunchAsAdministrator();
+            RelaunchAsAdministrator(e.Args);
+            Shutdown();
+            return;
+        }
+
+        // Check for single instance BEFORE opening the exclusive log file so a
+        // second launch does not contend with the running instance's Serilog sink.
+        if (!AcquireSingleInstanceMutex())
+        {
+            BringExistingInstanceToForeground();
             Shutdown();
             return;
         }
@@ -49,15 +61,6 @@ public partial class App : WpfApplication
         // Configure Serilog
         ConfigureSerilog();
         RegisterGlobalExceptionHandlers();
-
-        // Check for single instance
-        if (!AcquireSingleInstanceMutex())
-        {
-            Log.Warning("Another instance of AlwaysRun is already running");
-            BringExistingInstanceToForeground();
-            Shutdown();
-            return;
-        }
 
         // Setup DI
         _serviceProvider = ConfigureServices();
@@ -80,6 +83,14 @@ public partial class App : WpfApplication
         Log.Information("AlwaysRun application started");
     }
 
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        Log.Information("Windows session ending ({Reason}); shutting down managed applications", e.ReasonSessionEnding);
+        _mainWindow?.MarkShuttingDown();
+        base.OnSessionEnding(e);
+        Shutdown();
+    }
+
     protected override void OnExit(WpfExitEventArgs e)
     {
         Log.Information("AlwaysRun application exiting");
@@ -87,8 +98,15 @@ public partial class App : WpfApplication
         _showWindowRegistration?.Unregister(null);
         _showWindowEvent?.Dispose();
 
-        _trayService?.Hide();
-        _trayService?.Dispose();
+        if (_trayService is not null)
+        {
+            _trayService.OpenRequested -= OnTrayOpenRequested;
+            _trayService.ExitRequested -= OnTrayExitRequested;
+            _trayService.PauseAllRequested -= OnTrayPauseAllRequested;
+            _trayService.ResumeAllRequested -= OnTrayResumeAllRequested;
+            _trayService.Hide();
+            _trayService.Dispose();
+        }
 
         if (_serviceProvider is IDisposable disposable)
         {
@@ -125,10 +143,29 @@ public partial class App : WpfApplication
     private void RegisterGlobalExceptionHandlers()
     {
         // A supervisor should keep running after an unexpected UI error, so log it
-        // and mark it handled instead of letting WPF end the process (and with it,
-        // monitoring of every managed app).
+        // and mark it handled — unless exceptions are looping uncontrollably, in which
+        // case letting the process crash avoids an infinite log-flooding freeze.
         DispatcherUnhandledException += (_, args) =>
         {
+            var now = DateTimeOffset.UtcNow;
+            while (_recentDispatcherExceptions.Count > 0 &&
+                   now - _recentDispatcherExceptions.Peek() > DispatcherExceptionWindow)
+            {
+                _recentDispatcherExceptions.Dequeue();
+            }
+
+            _recentDispatcherExceptions.Enqueue(now);
+
+            if (_recentDispatcherExceptions.Count >= MaxDispatcherExceptionsInWindow)
+            {
+                Log.Fatal(args.Exception,
+                    "Too many unhandled UI exceptions ({Count} within {WindowSeconds}s); terminating",
+                    _recentDispatcherExceptions.Count, DispatcherExceptionWindow.TotalSeconds);
+                Log.CloseAndFlush();
+                args.Handled = false;
+                return;
+            }
+
             Log.Error(args.Exception, "Unhandled exception on the UI thread");
             args.Handled = true;
         };
@@ -189,13 +226,11 @@ public partial class App : WpfApplication
                 {
                     showWindowEvent.Set();
                 }
-
-                Log.Information("Asked the running instance to show its window");
             }
         }
-        catch (Exception ex)
+        catch
         {
-            Log.Warning(ex, "Could not signal the running instance");
+            // Running instance may have exited concurrently; nothing else to do.
         }
     }
 
@@ -237,7 +272,7 @@ public partial class App : WpfApplication
 
     private void OnTrayOpenRequested(object? sender, EventArgs e)
     {
-        Dispatcher.Invoke(() =>
+        Dispatcher.InvokeAsync(() =>
         {
             _mainWindow?.BringToForeground();
         });
@@ -245,49 +280,82 @@ public partial class App : WpfApplication
 
     private async void OnTrayExitRequested(object? sender, EventArgs e)
     {
-        await RunOnUiThreadAsync(async () =>
+        try
         {
-            Log.Information("Exit requested from tray");
+            await RunOnUiThreadAsync(async () =>
+            {
+                Log.Information("Exit requested from tray");
 
-            try
-            {
-                if (_mainWindow != null)
+                try
                 {
-                    await _mainWindow.ForceCloseAsync();
+                    if (_mainWindow != null)
+                    {
+                        await _mainWindow.ForceCloseAsync();
+                    }
                 }
-            }
-            finally
-            {
-                // Exit even if stopping the apps failed; disposal still ends them.
-                Shutdown();
-            }
-        });
+                finally
+                {
+                    // Exit even if stopping the apps failed; disposal still ends them.
+                    Shutdown();
+                }
+            });
+        }
+        catch (TaskCanceledException)
+        {
+            // Dispatcher is already shutting down.
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Error handling tray exit request");
+        }
     }
 
     private async void OnTrayPauseAllRequested(object? sender, EventArgs e)
     {
-        await RunOnUiThreadAsync(async () =>
+        try
         {
-            Log.Information("Pause All requested from tray");
-            var mainVm = _serviceProvider?.GetService<MainViewModel>();
-            if (mainVm != null)
+            await RunOnUiThreadAsync(async () =>
             {
-                await mainVm.PauseAllCommand.ExecuteAsync(null);
-            }
-        });
+                Log.Information("Pause All requested from tray");
+                var mainVm = _serviceProvider?.GetService<MainViewModel>();
+                if (mainVm != null)
+                {
+                    await mainVm.PauseAllCommand.ExecuteAsync(null);
+                }
+            });
+        }
+        catch (TaskCanceledException)
+        {
+            // Dispatcher is shutting down.
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Error handling tray Pause All request");
+        }
     }
 
     private async void OnTrayResumeAllRequested(object? sender, EventArgs e)
     {
-        await RunOnUiThreadAsync(async () =>
+        try
         {
-            Log.Information("Resume All requested from tray");
-            var mainVm = _serviceProvider?.GetService<MainViewModel>();
-            if (mainVm != null)
+            await RunOnUiThreadAsync(async () =>
             {
-                await mainVm.ResumeAllCommand.ExecuteAsync(null);
-            }
-        });
+                Log.Information("Resume All requested from tray");
+                var mainVm = _serviceProvider?.GetService<MainViewModel>();
+                if (mainVm != null)
+                {
+                    await mainVm.ResumeAllCommand.ExecuteAsync(null);
+                }
+            });
+        }
+        catch (TaskCanceledException)
+        {
+            // Dispatcher is shutting down.
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Error handling tray Resume All request");
+        }
     }
 
     /// <summary>
@@ -305,7 +373,7 @@ public partial class App : WpfApplication
         return principal.IsInRole(WindowsBuiltInRole.Administrator);
     }
 
-    private static void RelaunchAsAdministrator()
+    private static void RelaunchAsAdministrator(string[] args)
     {
         var exePath = Environment.ProcessPath;
         if (string.IsNullOrEmpty(exePath))
@@ -320,9 +388,14 @@ public partial class App : WpfApplication
             Verb = "runas"
         };
 
+        foreach (var arg in args)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
         try
         {
-            Process.Start(startInfo);
+            Process.Start(startInfo)?.Dispose();
         }
         catch (System.ComponentModel.Win32Exception)
         {

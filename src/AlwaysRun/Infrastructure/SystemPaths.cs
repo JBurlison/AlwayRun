@@ -14,8 +14,6 @@ public static class SystemPaths
     public static string PowerShell { get; } =
         Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
 
-    public static string Schtasks { get; } = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
-
     public static string Explorer { get; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
 }

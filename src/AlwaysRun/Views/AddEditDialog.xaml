@@ -5,33 +5,34 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:AlwaysRun.ViewModels"
         mc:Ignorable="d"
-        Title="{Binding WindowTitle}" 
-        Height="570" Width="650"
+        Title="{Binding WindowTitle}"
+        Width="650"
         MinHeight="570" MinWidth="550"
+        SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
-        ResizeMode="NoResize"
+        ResizeMode="CanResizeWithGrip"
         ShowInTaskbar="False"
         d:DataContext="{d:DesignInstance Type=vm:AddEditAppViewModel}">
-    
+
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVisConverter"/>
-        
+
         <Style TargetType="Label">
             <Setter Property="VerticalAlignment" Value="Center"/>
             <Setter Property="Margin" Value="0,0,5,0"/>
         </Style>
-        
+
         <Style TargetType="TextBox">
             <Setter Property="VerticalAlignment" Value="Center"/>
             <Setter Property="Padding" Value="3"/>
         </Style>
-        
+
         <Style TargetType="Button">
             <Setter Property="Padding" Value="15,5"/>
             <Setter Property="MinWidth" Value="80"/>
         </Style>
     </Window.Resources>
-    
+
     <Grid Margin="15">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -49,18 +50,18 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="110"/>
+            <ColumnDefinition Width="120"/>
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
         </Grid.ColumnDefinitions>
-        
+
         <!-- Display Name -->
         <Label Grid.Row="0" Content="Display Name:"/>
         <TextBox Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2"
                  Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}"
                  MaxLength="100"
                  Margin="0,5"/>
-        
+
         <!-- File Path -->
         <Label Grid.Row="1" Content="File Path:"/>
         <TextBox Grid.Row="1" Grid.Column="1"
@@ -71,14 +72,14 @@
                 Content="Browse..."
                 Command="{Binding BrowseCommand}"
                 Margin="5,5,0,5"/>
-        
+
         <!-- Arguments -->
         <Label Grid.Row="2" Content="Arguments:"/>
         <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2"
                  Text="{Binding Arguments, UpdateSourceTrigger=PropertyChanged}"
                  Margin="0,5"
                  ToolTip="Optional command-line arguments"/>
-        
+
         <!-- Working Directory -->
         <Label Grid.Row="3" Content="Working Dir:"/>
         <TextBox Grid.Row="3" Grid.Column="1"
@@ -89,7 +90,7 @@
                 Content="Browse..."
                 Command="{Binding BrowseWorkingDirectoryCommand}"
                 Margin="5,5,0,5"/>
-        
+
         <!-- Restart Delay -->
         <Label Grid.Row="4" Content="Restart Delay:"/>
         <StackPanel Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2"
@@ -97,7 +98,7 @@
                     VerticalAlignment="Center"
                     Margin="0,5">
             <TextBox Width="60"
-                     Text="{Binding RestartDelaySeconds, UpdateSourceTrigger=PropertyChanged}"
+                     Text="{Binding RestartDelaySecondsText, UpdateSourceTrigger=PropertyChanged}"
                      ToolTip="Initial delay in seconds before restarting the application after it exits"/>
             <TextBlock Text="seconds (exponential backoff applies on repeated failures)"
                        VerticalAlignment="Center"
@@ -117,7 +118,7 @@
                     Orientation="Horizontal" Margin="0,5"
                     IsEnabled="{Binding ScheduledRestartEnabled}">
             <TextBox Width="60"
-                     Text="{Binding ScheduledRestartIntervalHours, UpdateSourceTrigger=PropertyChanged}"/>
+                     Text="{Binding ScheduledRestartIntervalHoursText, UpdateSourceTrigger=PropertyChanged}"/>
             <TextBlock Text="hours (use 24 for daily)" VerticalAlignment="Center" Margin="8,0,0,0"/>
         </StackPanel>
 
@@ -131,10 +132,10 @@
         <Label Grid.Row="8" Content="Graceful Command:"/>
         <TextBox Grid.Row="8" Grid.Column="1" Grid.ColumnSpan="2"
                  Text="{Binding GracefulShutdownCommand, UpdateSourceTrigger=PropertyChanged}"
-                 IsEnabled="{Binding ScheduledRestartEnabled}"
+                 IsEnabled="{Binding IsGracefulCommandSelected}"
                  Margin="0,5"
                  ToolTip="Used only by GracefulCommand. CtrlCThenY sends Ctrl+C, waits briefly, then sends Y and Enter. A 30-second force-kill fallback applies."/>
-        
+
         <!-- PowerShell Bypass Option -->
         <CheckBox Grid.Row="9" Grid.Column="1" Grid.ColumnSpan="2"
                   Content="Use -ExecutionPolicy Bypass for PowerShell scripts"
@@ -142,7 +143,7 @@
                   Visibility="{Binding ShowPowerShellBypass, Converter={StaticResource BoolToVisConverter}}"
                   Margin="0,10,0,5"
                   ToolTip="Allows running PowerShell scripts that may be blocked by execution policy"/>
-        
+
         <!-- Validation Error -->
         <Border Grid.Row="10" Grid.ColumnSpan="3"
                 Background="#FFEEEE"
@@ -156,7 +157,7 @@
                        Foreground="#CC0000"
                        TextWrapping="Wrap"/>
         </Border>
-        
+
         <!-- Buttons -->
         <StackPanel Grid.Row="12" Grid.ColumnSpan="3"
                     Orientation="Horizontal"

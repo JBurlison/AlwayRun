@@ -21,15 +21,24 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
             return Result<Process>.Failure($"File not found: {app.FilePath}");
         }
 
+        var workingDirectory = ResolveWorkingDirectory(app);
+        if (!Directory.Exists(workingDirectory))
+        {
+            logger.LogError("Working directory not found: {WorkingDirectory} for app {DisplayName} ({AppId})",
+                workingDirectory, app.DisplayName, app.Id);
+            return Result<Process>.Failure($"Working directory not found: {workingDirectory}");
+        }
+
+        Process? process = null;
         try
         {
-            var startInfo = BuildStartInfo(app);
+            var startInfo = BuildStartInfo(app, workingDirectory);
 
             logger.LogInformation(
                 "Starting process for {DisplayName} ({AppId}): {FileName} {Arguments} in {WorkingDirectory}",
                 app.DisplayName, app.Id, startInfo.FileName, startInfo.Arguments, startInfo.WorkingDirectory);
 
-            var process = new Process { StartInfo = startInfo };
+            process = new Process { StartInfo = startInfo };
             process.EnableRaisingEvents = true;
 
             bool started;
@@ -53,19 +62,26 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
         }
         catch (Exception ex)
         {
+            process?.Dispose();
             logger.LogError(ex, "Exception starting process for {DisplayName} ({AppId}): {FilePath}",
                 app.DisplayName, app.Id, app.FilePath);
             return Result<Process>.Failure($"Failed to start process: {ex.Message}");
         }
     }
 
-    private static ProcessStartInfo BuildStartInfo(ManagedAppConfig app)
+    internal static string ResolveWorkingDirectory(ManagedAppConfig app)
     {
-        var workingDirectory = app.WorkingDirectory;
-        if (string.IsNullOrEmpty(workingDirectory))
+        if (!string.IsNullOrWhiteSpace(app.WorkingDirectory))
         {
-            workingDirectory = Path.GetDirectoryName(app.FilePath) ?? Environment.CurrentDirectory;
+            return app.WorkingDirectory.Trim();
         }
+
+        return Path.GetDirectoryName(app.FilePath) ?? Environment.CurrentDirectory;
+    }
+
+    internal static ProcessStartInfo BuildStartInfo(ManagedAppConfig app, string? resolvedWorkingDirectory = null)
+    {
+        var workingDirectory = resolvedWorkingDirectory ?? ResolveWorkingDirectory(app);
 
         return app.AppType switch
         {
@@ -116,6 +132,7 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
 
     private static string BuildBatchArguments(ManagedAppConfig app)
     {
+        // /d prevents cmd from running HKCU\...\Command Processor\AutoRun as Administrator.
         // Without /s, cmd strips the first and last quote on the line whenever it
         // contains more than two, which breaks a quoted path followed by quoted
         // arguments. With /s it removes only the outer pair added here.
@@ -123,6 +140,6 @@ public sealed class ProcessLauncher(ILogger<ProcessLauncher> logger) : IProcessL
             ? $"\"{app.FilePath}\""
             : $"\"{app.FilePath}\" {app.Arguments}";
 
-        return $"/s /c \"{command}\"";
+        return $"/d /s /c \"{command}\"";
     }
 }

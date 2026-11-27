@@ -48,6 +48,13 @@ public partial class MainWindow : Window
         dialog.ShowDialog();
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _viewModel.ShowAddEditDialogRequested -= OnShowAddEditDialogRequested;
+        _viewModel.ShowHistoryDialogRequested -= OnShowHistoryDialogRequested;
+        base.OnClosed(e);
+    }
+
     private async void Window_Closing(object sender, CancelEventArgs e)
     {
         if (_forceClose)
@@ -75,11 +82,26 @@ public partial class MainWindow : Window
         // stopping the apps can finish synchronously, and Close() throws if it is
         // called while the window is still closing.
         await Task.Yield();
-        await ForceCloseAsync();
+        try
+        {
+            await ForceCloseAsync();
+        }
+        finally
+        {
+            // ShutdownMode is OnExplicitShutdown, so we must always shut down the
+            // application even if stopping apps threw an exception.
+            System.Windows.Application.Current.Shutdown();
+        }
+    }
 
-        // ShutdownMode is OnExplicitShutdown, so closing the window alone would leave
-        // AlwaysRun running in the tray with a window that can never be shown again.
-        System.Windows.Application.Current.Shutdown();
+    /// <summary>
+    /// Marks the window as shutting down so Windows session termination can close it
+    /// cleanly without minimizing to the tray.
+    /// </summary>
+    public void MarkShuttingDown()
+    {
+        _shutdownStarted = true;
+        _forceClose = true;
     }
 
     /// <summary>
@@ -116,7 +138,10 @@ public partial class MainWindow : Window
         }
 
         Show();
-        WindowState = WindowState.Normal;
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
         Activate();
         Topmost = true;
         Topmost = false;

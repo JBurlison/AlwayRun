@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AlwaysRun.Infrastructure;
@@ -11,12 +12,12 @@ namespace AlwaysRun.Services;
 /// JSON-lines file-based recovery log service. One file per application, stored in
 /// %APPDATA%/AlwaysRun/history/{appId}.jsonl — one JSON object per line for fast appends.
 /// </summary>
-public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRecoveryLogService
+public sealed class RecoveryLogService : IRecoveryLogService, IDisposable
 {
     // Once a history file passes this size it is trimmed to the newest entries, so an
     // app that crash-loops for months does not grow its file without bound.
-    private const long TrimThresholdBytes = 1024 * 1024;
-    private const int RetainedEntriesAfterTrim = 2000;
+    private const long DefaultTrimThresholdBytes = 1024 * 1024;
+    private const int DefaultRetainedEntriesAfterTrim = 2000;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -25,15 +26,36 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private readonly ILogger<RecoveryLogService> _logger;
+    private readonly string _historyDirectory;
+    private readonly long _trimThresholdBytes;
+    private readonly int _retainedEntriesAfterTrim;
+
     // Events are logged fire-and-forget from several threads, often in pairs (for
     // example Stopped then Paused). Concurrent opens of the same file fail, so all
     // file access goes through this lock.
     private readonly SemaphoreSlim _fileLock = new(1, 1);
 
-    private static string HistoryDirectory => Path.Combine(AppPaths.AppDataDirectory, "history");
+    public RecoveryLogService(ILogger<RecoveryLogService> logger)
+        : this(logger, Path.Combine(AppPaths.AppDataDirectory, "history"),
+            DefaultTrimThresholdBytes, DefaultRetainedEntriesAfterTrim)
+    {
+    }
 
-    private static string GetLogFilePath(Guid appId) =>
-        Path.Combine(HistoryDirectory, $"{appId}.jsonl");
+    internal RecoveryLogService(
+        ILogger<RecoveryLogService> logger,
+        string historyDirectory,
+        long trimThresholdBytes = DefaultTrimThresholdBytes,
+        int retainedEntriesAfterTrim = DefaultRetainedEntriesAfterTrim)
+    {
+        _logger = logger;
+        _historyDirectory = historyDirectory;
+        _trimThresholdBytes = trimThresholdBytes;
+        _retainedEntriesAfterTrim = retainedEntriesAfterTrim;
+    }
+
+    private string GetLogFilePath(Guid appId) =>
+        Path.Combine(_historyDirectory, $"{appId}.jsonl");
 
     /// <inheritdoc/>
     public async ValueTask LogEventAsync(Guid appId, RecoveryEvent recoveryEvent, CancellationToken ct = default)
@@ -43,7 +65,7 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
             await _fileLock.WaitAsync(ct);
             try
             {
-                Directory.CreateDirectory(HistoryDirectory);
+                Directory.CreateDirectory(_historyDirectory);
 
                 var filePath = GetLogFilePath(appId);
                 var json = JsonSerializer.Serialize(recoveryEvent, JsonOptions);
@@ -56,17 +78,22 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
                 _fileLock.Release();
             }
 
-            logger.LogDebug("Logged {EventType} event for app {AppId}", recoveryEvent.EventType, appId);
+            _logger.LogDebug("Logged {EventType} event for app {AppId}", recoveryEvent.EventType, appId);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Failed to write recovery event for app {AppId}", appId);
+            _logger.LogError(ex, "Failed to write recovery event for app {AppId}", appId);
         }
     }
 
     /// <inheritdoc/>
     public async ValueTask<IReadOnlyList<RecoveryEvent>> GetHistoryAsync(Guid appId, int maxEntries = 500, CancellationToken ct = default)
     {
+        if (maxEntries <= 0)
+        {
+            return [];
+        }
+
         var filePath = GetLogFilePath(appId);
 
         try
@@ -108,15 +135,15 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
                 }
                 catch (JsonException ex)
                 {
-                    logger.LogWarning(ex, "Skipping malformed history line for app {AppId}", appId);
+                    _logger.LogWarning(ex, "Skipping malformed history line for app {AppId}", appId);
                 }
             }
 
             return events;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Failed to read recovery history for app {AppId}", appId);
+            _logger.LogError(ex, "Failed to read recovery history for app {AppId}", appId);
             return [];
         }
     }
@@ -133,7 +160,7 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
                 if (File.Exists(filePath))
                 {
                     File.Delete(filePath);
-                    logger.LogInformation("Cleared recovery history for app {AppId}", appId);
+                    _logger.LogInformation("Cleared recovery history for app {AppId}", appId);
                 }
             }
             finally
@@ -141,23 +168,80 @@ public sealed class RecoveryLogService(ILogger<RecoveryLogService> logger) : IRe
                 _fileLock.Release();
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Failed to clear recovery history for app {AppId}", appId);
+            _logger.LogError(ex, "Failed to clear recovery history for app {AppId}", appId);
         }
     }
 
-    private static async Task TrimIfNeededAsync(string filePath, CancellationToken ct)
+    private async Task TrimIfNeededAsync(string filePath, CancellationToken ct)
     {
-        if (new FileInfo(filePath).Length <= TrimThresholdBytes)
+        if (new FileInfo(filePath).Length <= _trimThresholdBytes)
         {
             return;
         }
 
         var lines = await File.ReadAllLinesAsync(filePath, ct);
-        if (lines.Length > RetainedEntriesAfterTrim)
+        if (lines.Length <= 1)
         {
-            await File.WriteAllLinesAsync(filePath, lines[^RetainedEntriesAfterTrim..], ct);
+            return;
         }
+
+        // Retain the newest lines that fit within BOTH the entry limit and a target byte
+        // budget (half the trim threshold) so long lines still shrink the file instead of
+        // re-reading the entire file on every subsequent append.
+        var targetBytes = Math.Max(1, _trimThresholdBytes / 2);
+        var newlineBytes = Encoding.UTF8.GetByteCount(Environment.NewLine);
+        var retained = new List<string>(Math.Min(lines.Length, _retainedEntriesAfterTrim));
+        long accumulatedBytes = 0;
+
+        for (var i = lines.Length - 1; i >= 0 && retained.Count < _retainedEntriesAfterTrim; i--)
+        {
+            var lineBytes = Encoding.UTF8.GetByteCount(lines[i]) + newlineBytes;
+            if (retained.Count > 0 && accumulatedBytes + lineBytes > targetBytes)
+            {
+                break;
+            }
+
+            retained.Add(lines[i]);
+            accumulatedBytes += lineBytes;
+        }
+
+        retained.Reverse();
+
+        // Atomic write via temporary file so abrupt process exit cannot truncate history.
+        var tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllLinesAsync(tempPath, retained, ct);
+            try
+            {
+                File.Replace(tempPath, filePath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                File.Copy(tempPath, filePath, overwrite: true);
+                File.Delete(tempPath);
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best-effort temp cleanup.
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        _fileLock.Dispose();
     }
 }
