@@ -253,6 +253,8 @@ public partial class App : WpfApplication
         services.AddSingleton<IRecoveryLogService, RecoveryLogService>();
         services.AddSingleton<IProcessMonitorService, ProcessMonitorService>();
         services.AddSingleton<IValidationService, ValidationService>();
+        services.AddSingleton<IAppCoordinator, AppCoordinator>();
+        services.AddSingleton<IWebUiService, WebUiService>();
         services.AddSingleton<IShellService, ShellService>();
         services.AddSingleton<ITrayService, TrayService>();
 

@@ -76,11 +76,9 @@ public sealed class ViewModelTests : IDisposable
         vm.FilePath = _fileA;
         Assert.Equal(_subDirA, vm.WorkingDirectory);
 
-        // Still matches previous auto-filled directory -> should follow new file.
         vm.FilePath = _fileB;
         Assert.Equal(_subDirB, vm.WorkingDirectory);
 
-        // User chooses a custom directory -> switching file preserves custom choice.
         vm.WorkingDirectory = _tempDir;
         vm.FilePath = _fileA;
         Assert.Equal(_tempDir, vm.WorkingDirectory);
@@ -93,17 +91,14 @@ public sealed class ViewModelTests : IDisposable
         vm.DisplayName = "App";
         vm.FilePath = _fileA;
 
-        // Invalid working directory blocks save.
         vm.WorkingDirectory = Path.Combine(_tempDir, "DoesNotExist");
         Assert.True(vm.HasValidationError);
         Assert.False(vm.SaveCommand.CanExecute(null));
 
-        // Restoring valid directory clears error.
         vm.WorkingDirectory = _subDirA;
         Assert.False(vm.HasValidationError);
         Assert.True(vm.SaveCommand.CanExecute(null));
 
-        // IsGracefulCommandSelected tracks both toggle and stop method.
         Assert.False(vm.IsGracefulCommandSelected);
         vm.ScheduledRestartEnabled = true;
         vm.ScheduledRestartMethod = ScheduledRestartMethod.CtrlCThenY;
@@ -122,16 +117,52 @@ public sealed class ViewModelTests : IDisposable
     }
 
     [Fact]
+    public void WebUiSettingsViewModel_ValidatesInternalIpsAndPort()
+    {
+        var vm = new WebUiSettingsViewModel(true, true, 5080, ["127.0.0.1", "10.0.0.166"], [], []);
+        Assert.False(vm.HasValidationError);
+        Assert.True(vm.SaveCommand.CanExecute(null));
+        Assert.True(vm.McpEnabled);
+
+        // Reject public/WAN IP
+        vm.BindAddressesText = "127.0.0.1, 8.8.8.8";
+        Assert.True(vm.HasValidationError);
+        Assert.False(vm.SaveCommand.CanExecute(null));
+
+        // Reject wildcard
+        vm.BindAddressesText = "0.0.0.0";
+        Assert.True(vm.HasValidationError);
+        Assert.False(vm.SaveCommand.CanExecute(null));
+
+        // Valid internal IPs pass
+        vm.BindAddressesText = "127.0.0.1, 10.0.0.166";
+        Assert.False(vm.HasValidationError);
+        Assert.True(vm.SaveCommand.CanExecute(null));
+
+        // Reject bad port
+        vm.PortText = "70000";
+        Assert.True(vm.HasValidationError);
+        Assert.False(vm.SaveCommand.CanExecute(null));
+
+        vm.PortText = "5080";
+        vm.SaveCommand.Execute(null);
+        Assert.True(vm.DialogResult);
+        Assert.Equal(5080, vm.ResultPort);
+        Assert.Equal(["127.0.0.1", "10.0.0.166"], vm.ResultBindAddresses);
+    }
+
+    [Fact]
     public async Task MainViewModel_RefusesToOverwriteConfigWhenInitialLoadFailed()
     {
         var configService = new StubConfigService { ThrowOnLoad = true };
         var autoStart = new StubAutoStartService();
-        using var vm = CreateMainVm(configService, autoStart);
+        var (coordinator, vm, _) = CreateMainStack(configService, autoStart);
+        using var _c = coordinator;
+        using var _v = vm;
 
         await vm.InitializeAsync();
         Assert.Contains("Initialization failed", vm.StatusMessage);
 
-        // Toggling settings or calling PauseAll must NOT overwrite config.json with an empty list.
         vm.ExitOnClose = true;
         await vm.PauseAllCommand.ExecuteAsync(null);
         await Task.Delay(50);
@@ -148,7 +179,9 @@ public sealed class ViewModelTests : IDisposable
             InitialEnabled = false,
             NextSetResult = Result.Failure("Access denied")
         };
-        using var vm = CreateMainVm(configService, autoStart);
+        var (coordinator, vm, _) = CreateMainStack(configService, autoStart);
+        using var _c = coordinator;
+        using var _v = vm;
 
         await vm.InitializeAsync();
         Assert.False(vm.AutoStartEnabled);
@@ -161,33 +194,62 @@ public sealed class ViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task MainViewModel_PersistsAutoStartEnabledWhenRegistrationSucceeds()
+    public async Task MainViewModel_PersistsAutoStartEnabledAndSyncsWithRemoteCoordinatorChanges()
     {
         var configService = new StubConfigService();
         var autoStart = new StubAutoStartService { InitialEnabled = false, NextSetResult = Result.Success() };
-        using var vm = CreateMainVm(configService, autoStart);
+        var (coordinator, vm, webUi) = CreateMainStack(configService, autoStart);
+        using var _c = coordinator;
+        using var _v = vm;
 
         await vm.InitializeAsync();
-        vm.AutoStartEnabled = true;
+        Assert.True(webUi.IsRunning);
 
+        vm.AutoStartEnabled = true;
         await WaitUntilAsync(() => configService.SaveCallCount > 0);
         Assert.NotNull(configService.LastSaved);
         Assert.True(configService.LastSaved.AutoStartEnabled);
+
+        // Simulate a remote Web UI client adding an app via IAppCoordinator
+        var addResult = await coordinator.AddAppAsync(ManagedAppConfig.Create("RemoteApp", _fileA, AppType.Exe, _subDirA));
+        Assert.True(addResult.IsSuccess);
+        Assert.Single(vm.Apps);
+        Assert.Equal("RemoteApp", vm.Apps[0].DisplayName);
+
+        // Simulate remote Web UI removing it
+        var removeResult = await coordinator.RemoveAppAsync(addResult.Value!.Id);
+        Assert.True(removeResult.IsSuccess);
+        Assert.Empty(vm.Apps);
     }
 
     private AddEditAppViewModel CreateAddEditVm() =>
         new(new ValidationService(NullLogger<ValidationService>.Instance),
             NullLogger<AddEditAppViewModel>.Instance);
 
-    private MainViewModel CreateMainVm(StubConfigService configService, StubAutoStartService autoStart) =>
-        new(
+    private (AppCoordinator Coordinator, MainViewModel Vm, StubWebUiService WebUi) CreateMainStack(
+        StubConfigService configService,
+        StubAutoStartService autoStart)
+    {
+        var recovery = new StubRecoveryLogService();
+        var coordinator = new AppCoordinator(
             configService,
             new StubProcessMonitorService(),
             autoStart,
+            recovery,
+            new ValidationService(NullLogger<ValidationService>.Instance),
+            NullLogger<AppCoordinator>.Instance);
+
+        var webUi = new StubWebUiService();
+        var vm = new MainViewModel(
+            coordinator,
+            webUi,
             new StubShellService(),
-            new StubRecoveryLogService(),
+            recovery,
             NullLogger<MainViewModel>.Instance,
             CreateAddEditVm);
+
+        return (coordinator, vm, webUi);
+    }
 
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)
     {
@@ -269,9 +331,36 @@ public sealed class ViewModelTests : IDisposable
         public AppStatus GetStatus(Guid appId) => AppStatus.Stopped;
     }
 
+    private sealed class StubWebUiService : IWebUiService
+    {
+        public bool IsRunning { get; private set; }
+        public IReadOnlyList<string> ListeningUrls { get; private set; } = [];
+        public IReadOnlyList<string> McpEndpoints => IsRunning ? ListeningUrls.Select(u => $"{u}/mcp").ToList() : [];
+        public string? LastError => null;
+        public event EventHandler? StatusChanged;
+
+        public Task ReconfigureAsync(bool enabled, int port, IReadOnlyList<string> bindAddresses, CancellationToken ct = default)
+        {
+            IsRunning = enabled;
+            ListeningUrls = enabled ? [$"http://127.0.0.1:{port}"] : [];
+            StatusChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync()
+        {
+            IsRunning = false;
+            ListeningUrls = [];
+            return Task.CompletedTask;
+        }
+
+        public void Dispose() { }
+    }
+
     private sealed class StubShellService : IShellService
     {
         public Result OpenFileLocation(string filePath) => Result.Success();
+        public Result OpenUrl(string url) => Result.Success();
     }
 
     private sealed class StubRecoveryLogService : IRecoveryLogService

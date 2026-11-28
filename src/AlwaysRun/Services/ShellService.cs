@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging;
 namespace AlwaysRun.Services;
 
 /// <summary>
-/// Shell operations for Windows Explorer integration.
+/// Shell operations for Windows Explorer and browser integration.
 /// </summary>
 public sealed class ShellService(ILogger<ShellService> logger) : IShellService
 {
@@ -50,6 +50,36 @@ public sealed class ShellService(ILogger<ShellService> logger) : IShellService
         {
             logger.LogError(ex, "Failed to open file location: {FilePath}", filePath);
             return Result.Failure($"Failed to open location: {ex.Message}");
+        }
+    }
+
+    /// <inheritdoc/>
+    public Result OpenUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url) ||
+            !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("http" or "https"))
+        {
+            return Result.Failure("Invalid URL.");
+        }
+
+        try
+        {
+            logger.LogDebug("Opening URL: {Url}", uri);
+            using (ConsoleControlService.EnterProcessCreation())
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = uri.ToString(),
+                    UseShellExecute = true
+                })?.Dispose();
+            }
+            return Result.Success();
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to open URL: {Url}", url);
+            return Result.Failure($"Failed to open URL: {ex.Message}");
         }
     }
 }

@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AlwaysRun — Remote Manager</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="brand">
+                <div class="brand-mark" aria-hidden="true">AR</div>
+                <div>
+                    <h1>AlwaysRun</h1>
+                    <div class="brand-sub">
+                        <span id="host-name">Connecting...</span>
+                        <span class="dot-sep">·</span>
+                        <span id="connection-pill" class="conn-pill conn-connecting">Connecting</span>
+                        <span id="mcp-sep" class="dot-sep hidden">·</span>
+                        <button type="button" id="mcp-badge" class="mcp-badge hidden" title="Click to copy MCP Streamable HTTP endpoint URL">MCP: /mcp</button>
+                    </div>
+                </div>
+            </div>
+            <div class="topbar-actions">
+                <label class="toggle-chip" title="Leave running applications alone, but suppress crash and scheduled restarts">
+                    <input type="checkbox" id="global-pause-toggle">
+                    <span>Pause Auto-Restarts</span>
+                </label>
+                <button id="btn-add" class="btn btn-primary">+ Add App</button>
+            </div>
+        </div>
+    </header>
+
+    <div id="global-pause-banner" class="alert-banner hidden" role="status">
+        Automatic crash and scheduled restarts are currently paused. Existing processes are untouched; uncheck to resume automatic restarts.
+    </div>
+
+    <main class="container">
+        <section class="stats-grid" aria-label="Summary">
+            <div class="stat-card">
+                <span class="stat-label">Total</span>
+                <strong id="stat-total" class="stat-value">0</strong>
+            </div>
+            <div class="stat-card stat-running">
+                <span class="stat-label">Running</span>
+                <strong id="stat-running" class="stat-value">0</strong>
+            </div>
+            <div class="stat-card stat-paused">
+                <span class="stat-label">Paused</span>
+                <strong id="stat-paused" class="stat-value">0</strong>
+            </div>
+            <div class="stat-card stat-error">
+                <span class="stat-label">Stopped / Error</span>
+                <strong id="stat-stopped" class="stat-value">0</strong>
+            </div>
+        </section>
+
+        <section class="toolbar">
+            <div class="toolbar-group">
+                <button id="btn-start-all" class="btn btn-secondary">Start All</button>
+                <button id="btn-stop-all" class="btn btn-secondary">Stop All</button>
+                <button id="btn-pause-all" class="btn btn-secondary">Pause All</button>
+                <button id="btn-resume-all" class="btn btn-secondary">Resume All</button>
+            </div>
+            <div class="toolbar-right">
+                <input id="search-input" type="search" class="search-input" placeholder="Filter applications..." aria-label="Filter applications">
+            </div>
+        </section>
+
+        <section class="card table-card">
+            <div id="empty-state" class="empty-state hidden">
+                <p>No managed applications configured yet.</p>
+                <button id="btn-empty-add" class="btn btn-primary">Add Your First Application</button>
+            </div>
+            <div class="table-wrap">
+                <table id="apps-table" class="apps-table">
+                    <thead>
+                        <tr>
+                            <th>Status</th>
+                            <th>Application</th>
+                            <th>Schedule</th>
+                            <th>Last Start</th>
+                            <th>Last Exit</th>
+                            <th>Exit Code</th>
+                            <th class="col-actions">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="apps-tbody"></tbody>
+                </table>
+            </div>
+        </section>
+    </main>
+
+    <!-- Add / Edit Application Modal -->
+    <div id="app-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="app-modal-title">
+        <div class="modal">
+            <div class="modal-header">
+                <h2 id="app-modal-title">Add Application</h2>
+                <button type="button" class="icon-btn" data-close="app-modal" aria-label="Close">&times;</button>
+            </div>
+            <form id="app-form" class="modal-body">
+                <input type="hidden" id="field-id">
+
+                <div class="form-row">
+                    <label for="field-name">Display Name</label>
+                    <input id="field-name" type="text" maxlength="100" required placeholder="e.g. Game Server">
+                </div>
+
+                <div class="form-row">
+                    <label for="field-path">File Path (.exe, .ps1, .bat, .cmd)</label>
+                    <div class="input-with-btn">
+                        <input id="field-path" type="text" required placeholder="C:\Apps\server.exe">
+                        <button type="button" id="btn-browse-file" class="btn btn-secondary">Browse</button>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <label for="field-args">Arguments (optional)</label>
+                    <input id="field-args" type="text" placeholder="--port 8080">
+                </div>
+
+                <div class="form-row">
+                    <label for="field-workdir">Working Directory</label>
+                    <div class="input-with-btn">
+                        <input id="field-workdir" type="text" placeholder="Defaults to the file's directory">
+                        <button type="button" id="btn-browse-dir" class="btn btn-secondary">Browse</button>
+                    </div>
+                </div>
+
+                <div class="form-row-inline">
+                    <div class="form-row">
+                        <label for="field-delay">Restart Delay (seconds)</label>
+                        <input id="field-delay" type="number" min="1" max="86400" value="2" required>
+                    </div>
+                </div>
+
+                <div class="form-divider"></div>
+
+                <label class="checkbox-row">
+                    <input id="field-sched-enabled" type="checkbox">
+                    <span>Restart this application on a schedule</span>
+                </label>
+
+                <div id="sched-fields" class="sched-group">
+                    <div class="form-row-inline">
+                        <div class="form-row">
+                            <label for="field-sched-hours">Restart Every (hours)</label>
+                            <input id="field-sched-hours" type="number" min="1" max="720" value="24">
+                        </div>
+                        <div class="form-row">
+                            <label for="field-sched-method">Stop Method</label>
+                            <select id="field-sched-method">
+                                <option value="forceKill">ForceKill</option>
+                                <option value="gracefulCommand">GracefulCommand</option>
+                                <option value="ctrlCThenY">CtrlCThenY</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="form-row">
+                        <label for="field-graceful-cmd">Graceful Shutdown Command</label>
+                        <input id="field-graceful-cmd" type="text" placeholder="Used only by GracefulCommand (30s force-kill fallback)">
+                    </div>
+                </div>
+
+                <label id="ps-bypass-row" class="checkbox-row hidden">
+                    <input id="field-ps-bypass" type="checkbox">
+                    <span>Use <code>-ExecutionPolicy Bypass</code> for PowerShell script</span>
+                </label>
+
+                <div id="app-form-error" class="form-error hidden" role="alert"></div>
+
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-close="app-modal">Cancel</button>
+                    <button type="submit" id="btn-save-app" class="btn btn-primary">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Remote File Browser Modal -->
+    <div id="browse-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="browse-modal-title">
+        <div class="modal modal-wide">
+            <div class="modal-header">
+                <h2 id="browse-modal-title">Browse Server Files</h2>
+                <button type="button" class="icon-btn" data-close="browse-modal" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="browse-bar">
+                    <button type="button" id="btn-browse-up" class="btn btn-secondary btn-sm">Up</button>
+                    <input type="text" id="browse-path-input" readonly>
+                    <button type="button" id="btn-browse-select-dir" class="btn btn-primary btn-sm hidden">Select This Folder</button>
+                </div>
+                <div id="browse-error" class="form-error hidden"></div>
+                <div id="browse-list" class="browse-list"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-close="browse-modal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Recovery History Modal -->
+    <div id="history-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-modal-title">
+        <div class="modal modal-wide">
+            <div class="modal-header">
+                <h2 id="history-modal-title">Recovery History</h2>
+                <button type="button" class="icon-btn" data-close="history-modal" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div id="history-summary" class="history-summary"></div>
+                <div class="history-table-wrap">
+                    <table class="history-table">
+                        <thead>
+                            <tr>
+                                <th>Timestamp</th>
+                                <th>Event</th>
+                                <th>Exit Code</th>
+                                <th>Uptime</th>
+                                <th>Attempt</th>
+                                <th>Error</th>
+                            </tr>
+                        </thead>
+                        <tbody id="history-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="btn-clear-history" class="btn btn-danger">Clear History</button>
+                <button type="button" class="btn btn-secondary" data-close="history-modal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Confirm Remove Modal -->
+    <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+        <div class="modal modal-sm">
+            <div class="modal-header">
+                <h2 id="confirm-modal-title">Confirm Remove</h2>
+                <button type="button" class="icon-btn" data-close="confirm-modal" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p id="confirm-modal-message"></p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-close="confirm-modal">Cancel</button>
+                <button type="button" id="btn-confirm-remove" class="btn btn-danger">Remove</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <script src="/app.js"></script>
+</body>
+</html>

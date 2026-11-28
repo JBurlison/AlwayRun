@@ -120,23 +120,46 @@
         
         <!-- Settings Panel -->
         <GroupBox Grid.Row="2" Header="Settings" Margin="5,0,5,5" Padding="5">
-            <WrapPanel Orientation="Horizontal">
-                <CheckBox Content="Start with Windows" 
-                          IsChecked="{Binding AutoStartEnabled}" 
-                          VerticalAlignment="Center"
-                          Margin="0,2,20,2"
-                          ToolTip="Launch AlwaysRun automatically when you log in"/>
-                <CheckBox Content="Exit on close (instead of minimize to tray)" 
-                          IsChecked="{Binding ExitOnClose}" 
-                          VerticalAlignment="Center"
-                          Margin="0,2,20,2"
-                          ToolTip="When unchecked, closing the window minimizes to system tray"/>
-                <CheckBox Content="Pause automatic restarts"
-                          IsChecked="{Binding AutoRestartPaused}"
-                          VerticalAlignment="Center"
-                          Margin="0,2,0,2"
-                          ToolTip="Leave running applications alone, but do not restart exited applications until unchecked"/>
-            </WrapPanel>
+            <StackPanel>
+                <WrapPanel Orientation="Horizontal">
+                    <CheckBox Content="Start with Windows" 
+                              IsChecked="{Binding AutoStartEnabled}" 
+                              VerticalAlignment="Center"
+                              Margin="0,2,20,2"
+                              ToolTip="Launch AlwaysRun automatically when you log in"/>
+                    <CheckBox Content="Exit on close (instead of minimize to tray)" 
+                              IsChecked="{Binding ExitOnClose}" 
+                              VerticalAlignment="Center"
+                              Margin="0,2,20,2"
+                              ToolTip="When unchecked, closing the window minimizes to system tray"/>
+                    <CheckBox Content="Pause automatic restarts"
+                              IsChecked="{Binding AutoRestartPaused}"
+                              VerticalAlignment="Center"
+                              Margin="0,2,20,2"
+                              ToolTip="Leave running applications alone, but do not restart exited applications until unchecked"/>
+                    <CheckBox Content="Remote Web UI (internal IPs only)"
+                              IsChecked="{Binding WebUiEnabled}"
+                              VerticalAlignment="Center"
+                              Margin="0,2,10,2"
+                              ToolTip="Serve a remote management Web UI strictly on loopback and private LAN IPs"/>
+                    <Button Content="Web UI Settings..."
+                            Command="{Binding ConfigureWebUiCommand}"
+                            Padding="8,2"
+                            Margin="0,2,8,2"
+                            VerticalAlignment="Center"/>
+                    <Button Content="Open Web UI"
+                            Command="{Binding OpenWebUiCommand}"
+                            Padding="8,2"
+                            Margin="0,2,0,2"
+                            VerticalAlignment="Center"/>
+                </WrapPanel>
+                <TextBlock Text="{Binding WebUiStatusText}"
+                           Foreground="#555555"
+                           FontSize="11"
+                           Margin="0,4,0,0"
+                           TextTrimming="CharacterEllipsis"
+                           ToolTip="{Binding WebUiStatusText}"/>
+            </StackPanel>
         </GroupBox>
         
         <!-- Status Bar -->

@@ -21,6 +21,7 @@ public partial class MainWindow : Window
 
         _viewModel.ShowAddEditDialogRequested += OnShowAddEditDialogRequested;
         _viewModel.ShowHistoryDialogRequested += OnShowHistoryDialogRequested;
+        _viewModel.ShowWebUiSettingsDialogRequested += OnShowWebUiSettingsDialogRequested;
 
         Loaded += OnLoaded;
     }
@@ -48,10 +49,20 @@ public partial class MainWindow : Window
         dialog.ShowDialog();
     }
 
+    private void OnShowWebUiSettingsDialogRequested(object? sender, WebUiSettingsViewModel vm)
+    {
+        var dialog = new WebUiSettingsDialog(vm)
+        {
+            Owner = this
+        };
+        dialog.ShowDialog();
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         _viewModel.ShowAddEditDialogRequested -= OnShowAddEditDialogRequested;
         _viewModel.ShowHistoryDialogRequested -= OnShowHistoryDialogRequested;
+        _viewModel.ShowWebUiSettingsDialogRequested -= OnShowWebUiSettingsDialogRequested;
         base.OnClosed(e);
     }
 

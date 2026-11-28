@@ -11,6 +11,8 @@ A Windows desktop application that monitors and automatically restarts your appl
 - **Pause/Resume** - Pause monitoring on individual applications (e.g., for updates) and resume when ready
 - **Global restart pause** - Suspend all automatic restarts without stopping processes that are already running
 - **Scheduled restarts** - Restart an item at a recurring interval by force-killing it, running a graceful command, or sending Ctrl+C followed by Y and Enter
+- **Remote Web UI (internal network only)** - Manage applications remotely from another device on your private LAN with live status updates (SSE), Start/Stop/Pause/Resume, Add/Edit/Remove, server file browsing, and Recovery History. Strictly binds only to loopback (`127.0.0.1`) and private LAN IPs (e.g., `10.x`, `172.16-31.x`, `192.168.x`) — never wildcards or public/WAN interfaces
+- **Embedded MCP Server (`/mcp`)** - Exposes a Streamable HTTP Model Context Protocol server on the same internal-only endpoints (e.g., `http://10.0.0.166:5080/mcp`) so AI agents (Antigravity, Claude Code, Cursor, VS Code) on your LAN can inspect status, start/stop/restart/pause/resume/manage apps, view recovery history, and browse host files
 - **System tray** - Minimizes to system tray; double-click to restore
 - **Per-app settings** - Arguments, working directory, PowerShell execution policy bypass
 
@@ -72,6 +74,35 @@ When a monitored application exits:
 - **Start with Windows** - Toggle auto-start on login (creates or removes the `AlwaysRun (<user name>)` scheduled task; an entry left in the Run key by older versions is migrated automatically)
 - **Exit on close** - When unchecked, closing the window minimizes to system tray
 - **Pause automatic restarts** - Leaves current processes running, suppresses crash and scheduled restarts, and starts missing non-paused items when unchecked
+- **Remote Web UI (internal IPs only)** - Serves the embedded management dashboard on port `5080` (configurable). Leave **Allowed Bind IPs** blank to bind automatically to `127.0.0.1` and active private LAN IPv4 addresses, or enter explicit internal IPs such as `127.0.0.1, 10.0.0.166`. Public/WAN IPs, wildcards (`0.0.0.0`), non-internal clients, DNS rebinding `Host` headers, and cross-site browser requests are rejected.
+
+### Accessing the Remote Web UI from Another LAN Machine
+
+Windows Defender Firewall blocks inbound connections from other LAN machines by default. To allow access from your local subnet on port `5080`, run once in an elevated PowerShell prompt on the host:
+
+```powershell
+New-NetFirewallRule -DisplayName "AlwaysRun Web UI" -Direction Inbound -Protocol TCP -LocalPort 5080 -RemoteAddress LocalSubnet -Action Allow
+```
+
+### Connecting an AI Agent to the MCP Server
+
+When **Remote Web UI** and **Enable MCP Server** are checked (both enabled by default), AlwaysRun serves a **Streamable HTTP MCP** endpoint at `http://<internal-ip>:<port>/mcp` (for example `http://127.0.0.1:5080/mcp` or `http://10.0.0.166:5080/mcp`).
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "alwaysrun": {
+      "url": "http://10.0.0.166:5080/mcp"
+    }
+  }
+}
+```
+
+Available MCP tools: `alwaysrun_get_status`, `alwaysrun_get_app`, `alwaysrun_start_app`, `alwaysrun_stop_app`, `alwaysrun_restart_app`, `alwaysrun_pause_app`, `alwaysrun_resume_app`, `alwaysrun_start_all`, `alwaysrun_stop_all`, `alwaysrun_pause_all`, `alwaysrun_resume_all`, `alwaysrun_set_global_pause`, `alwaysrun_add_app`, `alwaysrun_update_app`, `alwaysrun_remove_app`, `alwaysrun_get_history`, `alwaysrun_clear_history`, and `alwaysrun_browse_files`.
+
+Available MCP resources: `alwaysrun://state`, `alwaysrun://apps`, `alwaysrun://apps/{appId}`, and `alwaysrun://apps/{appId}/history`.
 
 ## Configuration
 

@@ -302,10 +302,59 @@ public sealed class ConfigService : IConfigService, IDisposable
             normalizedApps.Add(updated);
         }
 
+        var normalizedPort = config.WebUiPort <= 0
+            ? AppConfiguration.DefaultWebUiPort
+            : Math.Clamp(config.WebUiPort, AppConfiguration.MinWebUiPort, AppConfiguration.MaxWebUiPort);
+        if (normalizedPort != config.WebUiPort)
+        {
+            wasNormalized = true;
+        }
+
+        var rawBindAddresses = config.WebUiBindAddresses;
+        List<string> normalizedBindAddresses;
+        if (rawBindAddresses is null)
+        {
+            wasNormalized = true;
+            normalizedBindAddresses = [];
+        }
+        else
+        {
+            normalizedBindAddresses = [];
+            var seenAddresses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in rawBindAddresses)
+            {
+                if (InternalNetworkGuard.TryParseAllowedBindIp(raw, out var ip) && ip is not null)
+                {
+                    var canonical = ip.ToString();
+                    if (seenAddresses.Add(canonical))
+                    {
+                        normalizedBindAddresses.Add(canonical);
+                    }
+                    else
+                    {
+                        wasNormalized = true;
+                    }
+                    if (!string.Equals(raw, canonical, StringComparison.Ordinal))
+                    {
+                        wasNormalized = true;
+                    }
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "Removed non-internal or invalid WebUiBindAddresses entry '{Address}' from configuration",
+                        raw);
+                    wasNormalized = true;
+                }
+            }
+        }
+
         return config with
         {
             SchemaVersion = Math.Max(config.SchemaVersion, AppConfiguration.CurrentSchemaVersion),
-            Apps = normalizedApps
+            Apps = normalizedApps,
+            WebUiPort = normalizedPort,
+            WebUiBindAddresses = normalizedBindAddresses
         };
     }
 

@@ -13,25 +13,19 @@ using WpfMessageBoxResult = System.Windows.MessageBoxResult;
 namespace AlwaysRun.ViewModels;
 
 /// <summary>
-/// Main view model for the application window.
+/// Main view model for the application window. Synchronizes with <see cref="IAppCoordinator"/>
+/// so actions taken from either the WPF UI or the Remote Web UI stay live in both.
 /// </summary>
 public sealed partial class MainViewModel : ViewModelBase, IDisposable
 {
-    private readonly IConfigService _configService;
-    private readonly IProcessMonitorService _processMonitor;
-    private readonly IAutoStartService _autoStartService;
+    private readonly IAppCoordinator _coordinator;
+    private readonly IWebUiService _webUiService;
     private readonly IShellService _shellService;
     private readonly IRecoveryLogService _recoveryLogService;
     private readonly ILogger<MainViewModel> _logger;
     private readonly Func<AddEditAppViewModel> _addEditVmFactory;
 
-    // Serializes config snapshotting + persistence so concurrent fire-and-forget
-    // saves can never overwrite newer settings with an older snapshot.
-    private readonly SemaphoreSlim _saveLock = new(1, 1);
-
-    private AppConfiguration _currentConfig = AppConfiguration.CreateDefault();
-    private bool _configLoaded;
-    private bool _suppressAutoStartChanged;
+    private bool _suppressSettingSync;
     private bool _disposed;
 
     [ObservableProperty]
@@ -50,29 +44,37 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     private bool _autoRestartPaused;
 
     [ObservableProperty]
+    private bool _webUiEnabled;
+
+    [ObservableProperty]
+    private string _webUiStatusText = "Web UI: Off";
+
+    [ObservableProperty]
+    private string? _webUiPrimaryUrl;
+
+    [ObservableProperty]
     private bool _isLoading;
 
     [ObservableProperty]
     private string _statusMessage = "Ready";
 
     public MainViewModel(
-        IConfigService configService,
-        IProcessMonitorService processMonitor,
-        IAutoStartService autoStartService,
+        IAppCoordinator coordinator,
+        IWebUiService webUiService,
         IShellService shellService,
         IRecoveryLogService recoveryLogService,
         ILogger<MainViewModel> logger,
         Func<AddEditAppViewModel> addEditVmFactory)
     {
-        _configService = configService;
-        _processMonitor = processMonitor;
-        _autoStartService = autoStartService;
+        _coordinator = coordinator;
+        _webUiService = webUiService;
         _shellService = shellService;
         _recoveryLogService = recoveryLogService;
         _logger = logger;
         _addEditVmFactory = addEditVmFactory;
 
-        _processMonitor.StatusChanged += OnStatusChanged;
+        _coordinator.StateChanged += OnCoordinatorStateChanged;
+        _webUiService.StatusChanged += OnWebUiStatusChanged;
     }
 
     /// <summary>
@@ -86,58 +88,38 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     public event EventHandler<HistoryViewModel>? ShowHistoryDialogRequested;
 
     /// <summary>
-    /// Initializes the view model and loads configuration.
+    /// Event raised when the Web UI settings dialog should be shown.
+    /// </summary>
+    public event EventHandler<WebUiSettingsViewModel>? ShowWebUiSettingsDialogRequested;
+
+    /// <summary>
+    /// Initializes the view model, loads configuration, starts apps, and starts the Web UI if enabled.
     /// </summary>
     public async Task InitializeAsync(CancellationToken ct = default)
     {
         IsLoading = true;
-        _configLoaded = false;
         StatusMessage = "Loading configuration...";
 
         try
         {
             _logger.LogInformation("Initializing MainViewModel");
 
-            // Load configuration
-            _currentConfig = await _configService.LoadAsync(ct);
-            _configLoaded = true;
+            var initResult = await _coordinator.InitializeAsync(ct);
+            var snapshot = _coordinator.GetSnapshot();
+            ApplySnapshot(snapshot);
 
-            // Populate apps collection
-            Apps.Clear();
-            foreach (var app in _currentConfig.Apps)
+            if (!initResult.IsSuccess)
             {
-                Apps.Add(ManagedAppViewModel.FromConfig(app));
+                StatusMessage = $"Initialization failed: {initResult.Error}";
+                return;
             }
 
-            // Mirror current auto-start registration without triggering the user-toggle handler.
-            var isAutoStartEnabled = await _autoStartService.IsEnabledAsync(ct);
-            SetAutoStartPropertySilently(isAutoStartEnabled);
-            ExitOnClose = _currentConfig.ExitOnClose;
-            AutoRestartPaused = _currentConfig.AutoRestartPaused;
-
-            // Refresh an enabled task to keep its path up to date and migrate any legacy Run key.
-            if (isAutoStartEnabled)
-            {
-                var refreshResult = await _autoStartService.SetEnabledAsync(true, ct);
-                if (!refreshResult.IsSuccess)
-                {
-                    _logger.LogWarning("Could not refresh auto-start registration: {Error}", refreshResult.Error);
-                }
-            }
-
-            // Initialize process monitor
-            await _processMonitor.InitializeAsync(_currentConfig.Apps, ct);
-
-            if (AutoRestartPaused)
-            {
-                await _processMonitor.SetAutoRestartPausedAsync(true, ct);
-            }
-
-            // Start all non-paused apps unless automatic restarts are globally paused.
-            if (!AutoRestartPaused)
-            {
-                await _processMonitor.StartAllAsync(ct);
-            }
+            await _webUiService.ReconfigureAsync(
+                snapshot.WebUiEnabled,
+                snapshot.WebUiPort,
+                snapshot.WebUiBindAddresses,
+                ct);
+            RefreshWebUiStatus();
 
             StatusMessage = $"Loaded {Apps.Count} application(s)";
             _logger.LogInformation("MainViewModel initialized with {AppCount} apps", Apps.Count);
@@ -155,7 +137,7 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
 
     partial void OnAutoStartEnabledChanged(bool value)
     {
-        if (!_suppressAutoStartChanged && !IsLoading)
+        if (!_suppressSettingSync && !IsLoading)
         {
             _ = SetAutoStartAsync(value);
         }
@@ -163,30 +145,25 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
 
     partial void OnExitOnCloseChanged(bool value)
     {
-        if (!IsLoading)
+        if (!_suppressSettingSync && !IsLoading)
         {
-            _ = SaveConfigAsync();
+            _ = _coordinator.SetExitOnCloseAsync(value);
         }
     }
 
     partial void OnAutoRestartPausedChanged(bool value)
     {
-        if (!IsLoading)
+        if (!_suppressSettingSync && !IsLoading)
         {
             _ = SetAutoRestartPausedAsync(value);
         }
     }
 
-    private void SetAutoStartPropertySilently(bool value)
+    partial void OnWebUiEnabledChanged(bool value)
     {
-        _suppressAutoStartChanged = true;
-        try
+        if (!_suppressSettingSync && !IsLoading)
         {
-            AutoStartEnabled = value;
-        }
-        finally
-        {
-            _suppressAutoStartChanged = false;
+            _ = ToggleWebUiAsync(value);
         }
     }
 
@@ -194,8 +171,7 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         try
         {
-            await _processMonitor.SetAutoRestartPausedAsync(paused);
-            await SaveConfigAsync();
+            await _coordinator.SetAutoRestartPausedAsync(paused);
             StatusMessage = paused
                 ? "Automatic restarts paused; running applications were left alone"
                 : "Automatic restarts resumed";
@@ -209,18 +185,96 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
 
     private async Task SetAutoStartAsync(bool enabled)
     {
-        var result = await _autoStartService.SetEnabledAsync(enabled);
+        var result = await _coordinator.SetAutoStartEnabledAsync(enabled);
         if (!result.IsSuccess)
         {
             _logger.LogWarning("Failed to set auto-start: {Error}", result.Error);
-            SetAutoStartPropertySilently(!enabled);
+            WithSuppressedSync(() => AutoStartEnabled = !enabled);
             StatusMessage = $"Failed to update auto-start: {result.Error}";
             return;
         }
 
-        await SaveConfigAsync();
         StatusMessage = enabled ? "Auto-start enabled" : "Auto-start disabled";
     }
+
+    private async Task ToggleWebUiAsync(bool enabled)
+    {
+        var snapshot = _coordinator.GetSnapshot();
+        var result = await _coordinator.SetWebUiSettingsAsync(
+            enabled, snapshot.WebUiPort, snapshot.WebUiBindAddresses, snapshot.McpEnabled);
+        if (!result.IsSuccess)
+        {
+            WithSuppressedSync(() => WebUiEnabled = !enabled);
+            StatusMessage = $"Failed to update Web UI: {result.Error}";
+            return;
+        }
+
+        await _webUiService.ReconfigureAsync(enabled, snapshot.WebUiPort, snapshot.WebUiBindAddresses);
+        RefreshWebUiStatus();
+
+        StatusMessage = enabled
+            ? (_webUiService.IsRunning
+                ? $"Web UI listening on {string.Join(", ", _webUiService.ListeningUrls)}"
+                : $"Web UI failed to start: {_webUiService.LastError}")
+            : "Web UI stopped";
+    }
+
+    [RelayCommand]
+    private async Task ConfigureWebUiAsync()
+    {
+        var snapshot = _coordinator.GetSnapshot();
+        var vm = new WebUiSettingsViewModel(
+            snapshot.WebUiEnabled,
+            snapshot.McpEnabled,
+            snapshot.WebUiPort,
+            snapshot.WebUiBindAddresses,
+            _webUiService.ListeningUrls,
+            _webUiService.McpEndpoints);
+
+        ShowWebUiSettingsDialogRequested?.Invoke(this, vm);
+
+        if (vm.DialogResult == true)
+        {
+            var result = await _coordinator.SetWebUiSettingsAsync(
+                vm.WebUiEnabled,
+                vm.ResultPort,
+                vm.ResultBindAddresses,
+                vm.McpEnabled);
+
+            if (!result.IsSuccess)
+            {
+                StatusMessage = $"Web UI settings invalid: {result.Error}";
+                return;
+            }
+
+            WithSuppressedSync(() => WebUiEnabled = vm.WebUiEnabled);
+            await _webUiService.ReconfigureAsync(vm.WebUiEnabled, vm.ResultPort, vm.ResultBindAddresses);
+            RefreshWebUiStatus();
+
+            StatusMessage = vm.WebUiEnabled
+                ? (_webUiService.IsRunning
+                    ? $"Web UI listening on {string.Join(", ", _webUiService.ListeningUrls)}"
+                    : $"Web UI failed to start: {_webUiService.LastError}")
+                : "Web UI disabled";
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanOpenWebUi))]
+    private void OpenWebUi()
+    {
+        if (string.IsNullOrEmpty(WebUiPrimaryUrl))
+        {
+            return;
+        }
+
+        var result = _shellService.OpenUrl(WebUiPrimaryUrl);
+        if (!result.IsSuccess)
+        {
+            StatusMessage = $"Failed to open Web UI: {result.Error}";
+        }
+    }
+
+    private bool CanOpenWebUi() => !string.IsNullOrEmpty(WebUiPrimaryUrl);
 
     [RelayCommand]
     private async Task AddAsync()
@@ -234,23 +288,15 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
 
         if (vm.DialogResult == true && vm.ResultConfig is not null)
         {
-            var config = vm.ResultConfig;
-            var appVm = ManagedAppViewModel.FromConfig(config);
-
-            Apps.Add(appVm);
-            SelectedApp = appVm;
-
-            await _processMonitor.UpdateAppAsync(config);
-            await SaveConfigAsync();
-
-            // Start the new app if not paused
-            if (!config.IsPaused)
+            var result = await _coordinator.AddAppAsync(vm.ResultConfig);
+            if (!result.IsSuccess || result.Value is null)
             {
-                await _processMonitor.StartAsync(config.Id);
+                StatusMessage = $"Failed to add application: {result.Error}";
+                return;
             }
 
-            StatusMessage = $"Added: {config.DisplayName}";
-            _logger.LogInformation("Added new app: {DisplayName} ({AppId})", config.DisplayName, config.Id);
+            SelectedApp = Apps.FirstOrDefault(a => a.Id == result.Value.Id);
+            StatusMessage = $"Added: {result.Value.DisplayName}";
         }
     }
 
@@ -269,29 +315,14 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
 
         if (vm.DialogResult == true && vm.ResultConfig is not null)
         {
-            var config = vm.ResultConfig;
+            var result = await _coordinator.UpdateAppAsync(vm.ResultConfig);
+            if (!result.IsSuccess || result.Value is null)
+            {
+                StatusMessage = $"Failed to update application: {result.Error}";
+                return;
+            }
 
-            // Update the view model with editable properties
-            app.DisplayName = config.DisplayName;
-            app.FilePath = config.FilePath;
-            app.Arguments = config.Arguments;
-            app.WorkingDirectory = config.WorkingDirectory;
-            app.AppType = config.AppType;
-            app.UsePowerShellBypass = config.UsePowerShellBypass;
-            app.RestartDelaySeconds = config.RestartDelaySeconds;
-            app.ScheduledRestartEnabled = config.ScheduledRestartEnabled;
-            app.ScheduledRestartIntervalHours = config.ScheduledRestartIntervalHours;
-            app.ScheduledRestartMethod = config.ScheduledRestartMethod;
-            app.GracefulShutdownCommand = config.GracefulShutdownCommand;
-
-            // Use ToConfig() to preserve runtime state (IsPaused, timestamps) that
-            // the dialog's ResultConfig does not carry.
-            var updatedConfig = app.ToConfig();
-            await _processMonitor.UpdateAppAsync(updatedConfig);
-            await SaveConfigAsync();
-
-            StatusMessage = $"Updated: {config.DisplayName}";
-            _logger.LogInformation("Updated app: {DisplayName} ({AppId})", config.DisplayName, config.Id);
+            StatusMessage = $"Updated: {result.Value.DisplayName}";
         }
     }
 
@@ -300,28 +331,23 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         if (SelectedApp is not { } app) return;
 
-        var result = WpfMessageBox.Show(
+        var confirm = WpfMessageBox.Show(
             $"Are you sure you want to remove '{app.DisplayName}'?",
             "Confirm Remove",
             WpfMessageBoxButton.YesNo,
             WpfMessageBoxImage.Question);
 
-        if (result != WpfMessageBoxResult.Yes) return;
+        if (confirm != WpfMessageBoxResult.Yes) return;
 
-        var appId = app.Id;
         var displayName = app.DisplayName;
+        var result = await _coordinator.RemoveAppAsync(app.Id);
+        if (!result.IsSuccess)
+        {
+            StatusMessage = $"Failed to remove application: {result.Error}";
+            return;
+        }
 
-        _logger.LogInformation("Removing app: {DisplayName} ({AppId})", displayName, appId);
-
-        await _processMonitor.RemoveAppAsync(appId);
-        Apps.Remove(app);
         SelectedApp = null;
-
-        await SaveConfigAsync();
-
-        // Nothing can open this history once the app is gone.
-        await _recoveryLogService.ClearHistoryAsync(appId);
-
         StatusMessage = $"Removed: {displayName}";
     }
 
@@ -330,12 +356,7 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Pausing app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
-
-        app.IsPaused = true;
-        await _processMonitor.PauseAsync(app.Id);
-        await SaveConfigAsync();
-
+        await _coordinator.PauseAppAsync(app.Id);
         StatusMessage = $"Paused: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
@@ -345,12 +366,7 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Resuming app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
-
-        app.IsPaused = false;
-        await _processMonitor.ResumeAsync(app.Id);
-        await SaveConfigAsync();
-
+        await _coordinator.ResumeAppAsync(app.Id);
         StatusMessage = $"Resumed: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
@@ -360,12 +376,10 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Starting app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
         StatusMessage = $"Starting: {app.DisplayName}...";
+        await _coordinator.StartAppAsync(app.Id);
 
-        await _processMonitor.StartAsync(app.Id);
-
-        StatusMessage = _processMonitor.GetStatus(app.Id) == AppStatus.Error
+        StatusMessage = app.Status == AppStatus.Error
             ? $"Failed to start: {app.DisplayName}"
             : $"Started: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
@@ -376,10 +390,7 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         if (SelectedApp is not { } app) return;
 
-        _logger.LogInformation("Stopping app: {DisplayName} ({AppId})", app.DisplayName, app.Id);
-
-        await _processMonitor.StopAsync(app.Id);
-
+        await _coordinator.StopAppAsync(app.Id);
         StatusMessage = $"Stopped: {app.DisplayName}";
         NotifyAppCommandsCanExecuteChanged();
     }
@@ -389,9 +400,7 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         if (SelectedApp is null) return;
 
-        _logger.LogDebug("Opening location for {DisplayName}", SelectedApp.DisplayName);
         var result = _shellService.OpenFileLocation(SelectedApp.FilePath);
-
         if (!result.IsSuccess)
         {
             StatusMessage = $"Failed to open location: {result.Error}";
@@ -403,8 +412,6 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     {
         if (SelectedApp is null) return;
 
-        _logger.LogDebug("ShowHistory command invoked for {DisplayName}", SelectedApp.DisplayName);
-
         var vm = new HistoryViewModel(_recoveryLogService, SelectedApp.Id, SelectedApp.DisplayName);
         ShowHistoryDialogRequested?.Invoke(this, vm);
     }
@@ -412,11 +419,8 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task StartAllAsync()
     {
-        _logger.LogInformation("Starting all applications");
         StatusMessage = "Starting all applications...";
-
-        await _processMonitor.StartAllAsync();
-
+        await _coordinator.StartAllAsync();
         StatusMessage = "All applications started";
         NotifyAppCommandsCanExecuteChanged();
     }
@@ -424,11 +428,8 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task StopAllAsync()
     {
-        _logger.LogInformation("Stopping all applications");
         StatusMessage = "Stopping all applications...";
-
-        await _processMonitor.StopAllAsync();
-
+        await _coordinator.StopAllAsync();
         StatusMessage = "All applications stopped";
         NotifyAppCommandsCanExecuteChanged();
     }
@@ -436,23 +437,9 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task PauseAllAsync()
     {
-        if (IsLoading || !_configLoaded)
-        {
-            return;
-        }
+        if (IsLoading) return;
 
-        _logger.LogInformation("Pausing all applications");
-
-        foreach (var app in Apps.ToList())
-        {
-            if (!app.IsPaused)
-            {
-                app.IsPaused = true;
-                await _processMonitor.PauseAsync(app.Id);
-            }
-        }
-
-        await SaveConfigAsync();
+        await _coordinator.PauseAllAsync();
         StatusMessage = "All applications paused";
         NotifyAppCommandsCanExecuteChanged();
     }
@@ -460,23 +447,9 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task ResumeAllAsync()
     {
-        if (IsLoading || !_configLoaded)
-        {
-            return;
-        }
+        if (IsLoading) return;
 
-        _logger.LogInformation("Resuming all applications");
-
-        foreach (var app in Apps.ToList())
-        {
-            if (app.IsPaused)
-            {
-                app.IsPaused = false;
-                await _processMonitor.ResumeAsync(app.Id);
-            }
-        }
-
-        await SaveConfigAsync();
+        await _coordinator.ResumeAllAsync();
         StatusMessage = "All applications resumed";
         NotifyAppCommandsCanExecuteChanged();
     }
@@ -504,81 +477,117 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
         NotifyAppCommandsCanExecuteChanged();
     }
 
-    private void OnStatusChanged(object? sender, AppStatusChangedEventArgs e)
+    private void OnCoordinatorStateChanged(object? sender, AppStateSnapshot snapshot) =>
+        RunOnUiThread(() => ApplySnapshot(snapshot));
+
+    private void OnWebUiStatusChanged(object? sender, EventArgs e) =>
+        RunOnUiThread(RefreshWebUiStatus);
+
+    private void RunOnUiThread(Action action)
     {
         var dispatcher = WpfApplication.Current?.Dispatcher;
-        if (dispatcher is null)
+        if (dispatcher is null || dispatcher.CheckAccess())
         {
-            ApplyStatus(e);
+            action();
             return;
         }
 
-        if (dispatcher.CheckAccess())
-        {
-            ApplyStatus(e);
-            return;
-        }
-
-        // Queue rather than block: a synchronous Invoke from a monitor thread can
-        // deadlock against a UI-thread call into the monitor. Queued updates keep
-        // their order, and each event is a complete snapshot.
-        dispatcher.InvokeAsync(() => ApplyStatus(e));
+        dispatcher.InvokeAsync(action);
     }
 
-    private void ApplyStatus(AppStatusChangedEventArgs e)
+    private void ApplySnapshot(AppStateSnapshot snapshot)
     {
-        var app = Apps.FirstOrDefault(a => a.Id == e.AppId);
-        if (app is null) return;
-
-        app.Status = e.Status;
-        app.LastStartTime = e.LastStartTime ?? app.LastStartTime;
-        app.LastExitTime = e.LastExitTime ?? app.LastExitTime;
-        app.LastExitCode = e.LastExitCode ?? app.LastExitCode;
-        app.ErrorMessage = e.Error;
-
-        _logger.LogDebug("Status updated for {DisplayName}: {Status}", app.DisplayName, e.Status);
-
-        // Update command states when status changes
-        if (app == SelectedApp)
+        WithSuppressedSync(() =>
         {
-            NotifyAppCommandsCanExecuteChanged();
+            AutoStartEnabled = snapshot.AutoStartEnabled;
+            ExitOnClose = snapshot.ExitOnClose;
+            AutoRestartPaused = snapshot.AutoRestartPaused;
+            WebUiEnabled = snapshot.WebUiEnabled;
+        });
+
+        var incomingIds = new HashSet<Guid>(snapshot.Apps.Select(a => a.Id));
+
+        // Remove deleted apps
+        for (var i = Apps.Count - 1; i >= 0; i--)
+        {
+            if (!incomingIds.Contains(Apps[i].Id))
+            {
+                if (ReferenceEquals(SelectedApp, Apps[i]))
+                {
+                    SelectedApp = null;
+                }
+                Apps.RemoveAt(i);
+            }
         }
+
+        // Add or update existing apps in place so selection and scroll position stay intact.
+        foreach (var item in snapshot.Apps)
+        {
+            var existing = Apps.FirstOrDefault(a => a.Id == item.Id);
+            if (existing is null)
+            {
+                var vm = ManagedAppViewModel.FromConfig(item.ToConfig());
+                vm.Status = item.Status;
+                vm.ErrorMessage = item.ErrorMessage;
+                Apps.Add(vm);
+            }
+            else
+            {
+                existing.DisplayName = item.DisplayName;
+                existing.FilePath = item.FilePath;
+                existing.Arguments = item.Arguments;
+                existing.WorkingDirectory = item.WorkingDirectory;
+                existing.AppType = item.AppType;
+                existing.IsPaused = item.IsPaused;
+                existing.UsePowerShellBypass = item.UsePowerShellBypass;
+                existing.RestartDelaySeconds = item.RestartDelaySeconds;
+                existing.ScheduledRestartEnabled = item.ScheduledRestartEnabled;
+                existing.ScheduledRestartIntervalHours = item.ScheduledRestartIntervalHours;
+                existing.ScheduledRestartMethod = item.ScheduledRestartMethod;
+                existing.GracefulShutdownCommand = item.GracefulShutdownCommand;
+                existing.Status = item.Status;
+                existing.LastStartTime = item.LastStartTime;
+                existing.LastExitTime = item.LastExitTime;
+                existing.LastExitCode = item.LastExitCode;
+                existing.ErrorMessage = item.ErrorMessage;
+            }
+        }
+
+        NotifyAppCommandsCanExecuteChanged();
     }
 
-    private async Task SaveConfigAsync()
+    private void RefreshWebUiStatus()
     {
-        if (!_configLoaded)
+        if (_webUiService.IsRunning && _webUiService.ListeningUrls.Count > 0)
         {
-            _logger.LogWarning("Skipping configuration save because initial load did not succeed");
-            StatusMessage = "Configuration was not saved because initial load failed";
-            return;
+            WebUiPrimaryUrl = _webUiService.ListeningUrls[0];
+            var mcpSuffix = _webUiService.McpEndpoints.Count > 0 ? "  (MCP: /mcp)" : string.Empty;
+            WebUiStatusText = $"Web UI: {string.Join(" | ", _webUiService.ListeningUrls)}{mcpSuffix}";
+        }
+        else if (!string.IsNullOrEmpty(_webUiService.LastError))
+        {
+            WebUiPrimaryUrl = null;
+            WebUiStatusText = $"Web UI Error: {_webUiService.LastError}";
+        }
+        else
+        {
+            WebUiPrimaryUrl = null;
+            WebUiStatusText = "Web UI: Off";
         }
 
-        await _saveLock.WaitAsync();
+        OpenWebUiCommand.NotifyCanExecuteChanged();
+    }
+
+    private void WithSuppressedSync(Action action)
+    {
+        _suppressSettingSync = true;
         try
         {
-            var apps = Apps.Select(a => a.ToConfig()).ToList();
-            var config = _currentConfig with
-            {
-                Apps = apps,
-                AutoStartEnabled = AutoStartEnabled,
-                ExitOnClose = ExitOnClose,
-                AutoRestartPaused = AutoRestartPaused
-            };
-
-            await _configService.SaveAsync(config);
-            _currentConfig = config;
-
-            _logger.LogDebug("Configuration saved with {AppCount} apps", apps.Count);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to save configuration");
-            StatusMessage = "Failed to save configuration";
+            action();
         }
         finally
         {
-            _saveLock.Release();
+            _suppressSettingSync = false;
         }
     }
 
@@ -588,7 +597,8 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
     public async Task ShutdownAsync()
     {
         _logger.LogInformation("MainViewModel shutting down");
-        await _processMonitor.StopAllAsync();
+        await _webUiService.StopAsync();
+        await _coordinator.ShutdownAsync();
     }
 
     public void Dispose()
@@ -599,7 +609,7 @@ public sealed partial class MainViewModel : ViewModelBase, IDisposable
         }
 
         _disposed = true;
-        _processMonitor.StatusChanged -= OnStatusChanged;
-        _saveLock.Dispose();
+        _coordinator.StateChanged -= OnCoordinatorStateChanged;
+        _webUiService.StatusChanged -= OnWebUiStatusChanged;
     }
 }
