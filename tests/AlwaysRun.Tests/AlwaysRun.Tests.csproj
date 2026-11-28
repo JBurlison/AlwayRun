@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\AlwaysRun\AlwaysRun.csproj" />
+    <ProjectReference Include="..\..\src\AlwaysRun.McpBridge\AlwaysRun.McpBridge.csproj" />
   </ItemGroup>
 
 </Project>

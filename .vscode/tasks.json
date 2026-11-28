@@ -65,6 +65,51 @@
             "presentation": {
                 "reveal": "always"
             }
+        },
+        {
+            "label": "publish-mcp-bridge",
+            "type": "process",
+            "command": "dotnet",
+            "args": [
+                "publish",
+                "${workspaceFolder}/src/AlwaysRun.McpBridge/AlwaysRun.McpBridge.csproj",
+                "-c",
+                "Release",
+                "-r",
+                "win-x64",
+                "--self-contained",
+                "false",
+                "-o",
+                "${workspaceFolder}/publish"
+            ],
+            "problemMatcher": "$msCompile",
+            "group": "build",
+            "presentation": {
+                "reveal": "always"
+            }
+        },
+        {
+            "label": "publish-mcp-bridge-standalone",
+            "type": "process",
+            "command": "dotnet",
+            "args": [
+                "publish",
+                "${workspaceFolder}/src/AlwaysRun.McpBridge/AlwaysRun.McpBridge.csproj",
+                "-c",
+                "Release",
+                "-r",
+                "win-x64",
+                "--self-contained",
+                "true",
+                "-p:PublishSingleFile=true",
+                "-o",
+                "${workspaceFolder}/publish-standalone"
+            ],
+            "problemMatcher": "$msCompile",
+            "group": "build",
+            "presentation": {
+                "reveal": "always"
+            }
         }
     ]
 }

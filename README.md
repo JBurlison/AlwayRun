@@ -88,7 +88,39 @@ New-NetFirewallRule -DisplayName "AlwaysRun Web UI" -Direction Inbound -Protocol
 
 When **Remote Web UI** and **Enable MCP Server** are checked (both enabled by default), AlwaysRun serves a **Streamable HTTP MCP** endpoint at `http://<internal-ip>:<port>/mcp` (for example `http://127.0.0.1:5080/mcp` or `http://10.0.0.166:5080/mcp`).
 
-Example MCP client configuration:
+#### Claude Desktop (via `AlwaysRun.McpBridge.exe` — LAN-only, no HTTPS required)
+
+Claude Desktop's cloud Connectors UI requires public `https://` URLs and cannot reach private LAN IPs. Instead, use the included non-elevated stdio bridge (`AlwaysRun.McpBridge.exe`) in `%APPDATA%\Claude\claude_desktop_config.json` on your local PC:
+
+```json
+{
+  "mcpServers": {
+    "alwaysrun": {
+      "command": "C:\\path\\to\\AlwaysRun.McpBridge.exe",
+      "args": ["http://10.0.0.166:5080/mcp"]
+    }
+  }
+}
+```
+
+Publish the bridge alongside AlwaysRun (or standalone for another LAN PC without .NET installed):
+
+```powershell
+# Framework-dependent (next to AlwaysRun.exe in publish/)
+dotnet publish src/AlwaysRun.McpBridge/AlwaysRun.McpBridge.csproj -c Release -r win-x64 --self-contained false -o publish
+
+# Self-contained single-file exe for any Windows PC
+dotnet publish src/AlwaysRun.McpBridge/AlwaysRun.McpBridge.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish-standalone
+```
+
+#### Claude Code / Antigravity / Cursor / VS Code (Direct Streamable HTTP)
+
+```powershell
+# Claude Code CLI
+claude mcp add --transport http alwaysrun http://10.0.0.166:5080/mcp
+```
+
+Or in JSON config:
 
 ```json
 {

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using AlwaysRun.Models;
 using AlwaysRun.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -45,6 +46,19 @@ public sealed partial class WebUiSettingsViewModel : ViewModelBase
     public string FirewallCommandHint =>
         $"New-NetFirewallRule -DisplayName \"AlwaysRun Web UI\" -Direction Inbound -Protocol TCP -LocalPort {(int.TryParse(PortText?.Trim(), out var p) && p is >= 1 and <= 65535 ? p : AppConfiguration.DefaultWebUiPort)} -RemoteAddress LocalSubnet -Action Allow";
 
+    public string ClaudeDesktopConfigHint
+    {
+        get
+        {
+            var bridgePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AlwaysRun.McpBridge.exe")
+                .Replace("\\", "\\\\");
+            var endpoint = _primaryMcpEndpoint;
+            return $"{{\"mcpServers\":{{\"alwaysrun\":{{\"command\":\"{bridgePath}\",\"args\":[\"{endpoint}\"]}}}}}}";
+        }
+    }
+
+    private readonly string _primaryMcpEndpoint;
+
     public event EventHandler<bool>? CloseRequested;
 
     public WebUiSettingsViewModel(
@@ -68,6 +82,9 @@ public sealed partial class WebUiSettingsViewModel : ViewModelBase
         ActiveMcpUrlsText = activeMcpEndpoints.Count > 0
             ? string.Join("  |  ", activeMcpEndpoints)
             : (mcpEnabled ? "Not listening" : "Disabled");
+        _primaryMcpEndpoint = activeMcpEndpoints.Count > 0
+            ? activeMcpEndpoints[0]
+            : $"http://127.0.0.1:{port}/mcp";
 
         Validate();
     }

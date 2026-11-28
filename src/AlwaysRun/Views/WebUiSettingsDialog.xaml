@@ -88,6 +88,10 @@
                 <TextBlock Text="Windows Firewall (for access from other LAN machines):" FontWeight="SemiBold" FontSize="11"/>
                 <TextBox Text="{Binding FirewallCommandHint, Mode=OneWay}"
                          IsReadOnly="True" BorderThickness="0" Background="Transparent"
+                         FontFamily="Consolas" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,8"/>
+                <TextBlock Text="Claude Desktop (%APPDATA%\Claude\claude_desktop_config.json via AlwaysRun.McpBridge.exe):" FontWeight="SemiBold" FontSize="11"/>
+                <TextBox Text="{Binding ClaudeDesktopConfigHint, Mode=OneWay}"
+                         IsReadOnly="True" BorderThickness="0" Background="Transparent"
                          FontFamily="Consolas" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,0"/>
             </StackPanel>
         </Border>
